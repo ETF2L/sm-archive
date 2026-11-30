@@ -61,24 +61,6 @@ smrunner test test_companion.smx --extensions <dist>/extensions --plugin smarchi
 
 `smrunner` loads the x86 extension, `smrunner64` the x64 one.
 
-## Layout
-
-| Path | What |
-|---|---|
-| `extension/src/core/` | The core, without SourceMod: `status`, `control` (abort, progress, limits), `stream` (sources, sinks, the transform adapters), `codec` and `codecs/` (one file per codec), `detect`, `entry` (an entry as a job reports it), `paths`, `base64`, `archive_io` (libarchive), `extract`, `jobs`, `pool`, `jobdesk` (job ids, owners, lanes, cancellation on unload, progress pacing). |
-| `extension/src/` | The SourceMod layer: `extension` (the job desk's receivers that call the plugins' callbacks, the shims' interface), `natives_*`. |
-| `extension/src/api/smarchive_api.h` | The internal interface of the shims. |
-| `extension/shims/` | `shim.*` and one directory per shim. |
-| `extension/tests/` | The unit tests and fixtures. |
-| `tests/` | The SourcePawn tests for smrunner. |
-| `vcpkg/` | The manifest, the overlay port `zlib` (zlib-ng in its zlib-compatible mode) and the triplets. |
-| `scripting/` | `smarchive.inc`, the companion plugin, the shims' includes. |
-
-Adding a codec: a value in `Codec`, an options struct in `codec.h` with its validation and names in `codec.cpp`, a file
-in `codecs/` with its `Transform`s (declared in `codecs/codecs.h`), its magic and file names in `detect.cpp`, its
-`CodecFormat` value, methodmap and natives in `smarchive.inc` and `natives_options.cpp`, and its round trips in the
-tests. Files, memory, limits, progress and tar on top come with it.
-
 ## Updating the libraries
 
 Move `builtin-baseline` in `vcpkg/vcpkg.json` (CI reads it from there) to a newer vcpkg commit, copy
