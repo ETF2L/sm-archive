@@ -42,7 +42,10 @@ their format's range and leave the handle as it was.
 Paths are relative to the game directory (for Team Fortress 2 `tf/`), UTF-8, with `/` between their parts. A path is
 refused when it is empty, starts with `/` or `file://`, contains `\` (which SourceMod turns into `/`), has an empty
 part (`a//b`, a trailing `/`) or a part that is `.` or `..`, or does not fit into the server's `PLATFORM_MAX_PATH`
-(4096 bytes, not SourcePawn's 256) below the game directory.
+(4096 bytes on Linux, 260 on Windows; not SourcePawn's 256) below the game directory. On Windows a path is also
+refused when a part is one Windows refuses: a device name (`con`, `prn`, `aux`, `nul`, `com0` to `com9`, `lpt0` to
+`lpt9`, also with an extension such as `nul.txt`), a part ending in `.` or a space, or one with `:` (drive letters,
+alternate data streams), `<`, `>`, `"`, `|`, `?`, `*` or a control character.
 
 Paths inside an archive (`AddFile`'s and `AddDirectory`'s `archivePath`, prefixes, `ReadEntry`'s `entryPath`) follow
 the same rules, without the length; `AddDirectory` also takes `""` for the archive's root, `AddFile` does not.
@@ -76,13 +79,15 @@ extraction writes into `<targetDir>.<job>.smarchive.tmp/` and renames it onto `t
 failure the temp file or staging directory is deleted, and the output does not exist or is unchanged.
 
 A temp file or staging directory is always created anew and never written through a symlink. A running job locks its
-temp file or staging directory (`flock`), and a job first deletes every `<outFile>.<n>.smarchive.tmp` and
-`<targetDir>.<n>.smarchive.tmp`, file or directory with everything in it, that no running job holds, of this server
-or of another one in the same game directory: what an interrupted job (a crash, a server stopped meanwhile) left
-behind is gone with the next job that writes the same output. Another job's sweep may delete a fresh temp file or
-staging directory before its job locks it; it is then created again, up to three times in all. When a running job
-holds the job's own temp name, the job fails. A shim's job writes SMbz2's and SMbrotli's `<outFile>.tmp` instead: a file or symlink there is deleted
-first, a directory there is left alone and fails the job with `ArchiveError_OpenOutput`.
+temp file or staging directory (Linux: `flock`; Windows: it holds it open with delete access, sharing only reading and
+writing, which no other job can open meanwhile), and a job first deletes every `<outFile>.<n>.smarchive.tmp` and
+`<targetDir>.<n>.smarchive.tmp`, file or directory with everything in it, that no running job holds, of this server or
+of another one in the same game directory: what an interrupted job (a crash, a server stopped meanwhile) left behind is
+gone with the next job that writes the same output. On Linux another job's sweep may delete a fresh temp file or staging
+directory before its job locks it; it is then created again, up to three times in all. On Windows a job creates it
+locked. While a job holds its temp file, Windows opens it only to those who share deleting it. When a running job holds
+the job's own temp name, the job fails. A shim's job writes SMbz2's and SMbrotli's `<outFile>.tmp` instead: a file or
+symlink there is deleted first, a directory there is left alone and fails the job with `ArchiveError_OpenOutput`.
 
 A job checks in this order: an existing output (unless `overwrite`), the output's directory (created if
 `createPath`, even when the job fails later), the input.
@@ -95,7 +100,7 @@ entries up to the one it reads:
 
 | Entry | What happens |
 |---|---|
-| A name that is not UTF-8 (e.g. an old zip with CP437 names) | The job fails with `ArchiveError_EntryName`. |
+| A name that is not UTF-8 (e.g. an old zip with CP437 names) | The job fails with `ArchiveError_EntryName`. On Windows libarchive reads a name the archive does not mark as UTF-8 in the system's code page, so such a name is valid there. |
 | An absolute path or a `..` part | The job fails with `ArchiveError_UnsafeEntry`. |
 | The same path twice (after normalizing) | The job fails with `ArchiveError_UnsafeEntry`. |
 | An encrypted entry or archive | The job fails with `ArchiveError_Encrypted`. |
@@ -107,12 +112,14 @@ Then, while extracting:
 
 | Entry | What happens |
 |---|---|
-| File | Created 0664, or 0775 when the archive marks it executable, less the umask; the archive's mtime. |
-| Directory | Created 0775 less the umask; its mtime is set at the end. |
-| Symlink | Created when its target is relative and, resolved from the link's directory as the kernel would, stays inside the target; else skipped (`ArchiveSkip_LinkOutside`). After the last entry every created symlink is resolved again with all links: one that a later link made lead out of the target or loop fails the job with `ArchiveError_UnsafeEntry`. |
+| A name Windows refuses (see [Paths](#paths)), on Windows | The job fails with `ArchiveError_EntryName`. |
+| File | Created 0664, or 0775 when the archive marks it executable, less the umask (Windows: no modes); the archive's mtime. |
+| Directory | Created 0775 less the umask (Windows: no modes); its mtime is set at the end. |
+| Symlink | Created when its target is relative and, resolved from the link's directory as the kernel would, stays inside the target; else skipped (`ArchiveSkip_LinkOutside`). After the last entry every created symlink is resolved again with all links: one that a later link made lead out of the target or loop fails the job with `ArchiveError_UnsafeEntry`. On Windows never created: skipped (`ArchiveSkip_SymlinkUnsupported`), so a later entry below its path is written into a plain directory. |
 | Hardlink | Created to a file this job extracted; else skipped (`ArchiveSkip_LinkTargetMissing`). |
 | Device, FIFO, socket | Skipped (`ArchiveSkip_SpecialFile`). |
 | A path that leads through a created link onto an existing file or link | The job fails with `ArchiveError_UnsafeEntry`. |
+| On Windows, a path that differs from an extracted one only in case | The job fails with `ArchiveError_UnsafeEntry`: Windows takes both as the same name. |
 
 Skipped entries are reported in the result with their reason. `prefixes`, an `ArchivePrefixes` handle, selects the
 entries at or below any of its paths (`addons` takes `addons` and `addons/...`, not `addons2`); only those are
@@ -161,5 +168,7 @@ One `ArchiveError` serves every format. The values a codec job can end with: `Op
 one named), `UnexpectedEOF` (also an empty input), `TrailingData`, `UnknownFormat` (Auto), `Unsupported`, the limits
 and `Cancelled`. Archive jobs add `Encrypted`, `EntryName`, `UnsafeEntry`, `LimitEntries` and `EntryNotFound`;
 `ReadEntry` ends with `Unsupported` for an entry that is no regular file.
-`Archive.Create` fails with `EntryName` when a source directory holds a name that is not UTF-8 or contains `\`,
-which would not come back as it went in. `Internal` is a bug; please report it with the message.
+`Archive.Create` fails with `EntryName` when a source directory holds a name that is not UTF-8 or contains `\`
+(on Windows: a name with half a UTF-16 surrogate pair), which would not come back as it went in. On Windows it skips
+junctions and other links among the sources as symlinks (`ArchiveSkip_SourceSymlink`) and marks no file executable.
+`Internal` is a bug; please report it with the message.

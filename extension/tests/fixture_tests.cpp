@@ -26,11 +26,11 @@ namespace {
 std::vector<std::string> FilesIn(const std::string &directory)
 {
 	std::vector<std::string> files;
-	if (!std::filesystem::is_directory(directory))
+	if (!std::filesystem::is_directory(std::filesystem::u8path(directory)))
 		return files;
-	for (const auto &entry : std::filesystem::directory_iterator(directory))
+	for (const auto &entry : std::filesystem::directory_iterator(std::filesystem::u8path(directory)))
 		if (entry.is_regular_file())
-			files.push_back(entry.path().string());
+			files.push_back(entry.path().generic_u8string());
 	std::sort(files.begin(), files.end());
 	return files;
 }
@@ -55,6 +55,40 @@ ExtractJob Extraction(const std::string &archive, const std::string &target)
 	return job;
 }
 
+#ifdef _WIN32
+/* Where Windows ends differently: no symlinks are created, so the entries
+ * after one are written as plain paths; and libarchive reads a zip name
+ * without the UTF-8 flag in the system's code page, so whether the cp437
+ * name is valid depends on the machine. Empty: skipped. */
+const std::vector<std::pair<std::string, std::string>> kWindowsOutcomes = {
+	{"UnsafeEntry.None-tar-link-then-file.tar.bz2", "None"},
+	{"UnsafeEntry.None-tar-link-retargeted.tar", "None"},
+	{"EntryName-zip-cp437.zip", ""},
+};
+#endif
+
+/* The errors a fixture's name gives for its extraction and its listing;
+ * false when it is skipped here. */
+bool ExpectedCodes(const std::string &name, ErrorCode &extracted, ErrorCode &listed)
+{
+	std::string codes = name.substr(0, name.find('-'));
+	size_t dot = codes.find('.');
+	std::string extractedName = codes.substr(0, dot);
+	std::string listedName = dot == std::string::npos ? extractedName : codes.substr(dot + 1);
+#ifdef _WIN32
+	for (const auto &[file, outcome] : kWindowsOutcomes) {
+		if (file != name)
+			continue;
+		if (outcome.empty())
+			return false;
+		extractedName = outcome;
+	}
+#endif
+	extracted = CodeNamed(extractedName);
+	listed = CodeNamed(listedName);
+	return true;
+}
+
 bool SameFiles(const std::string &expected, const std::string &actual)
 {
 	std::vector<std::string> tree = TreeOf(expected);
@@ -77,11 +111,10 @@ TEST(HostileArchivesFailAsNamed)
 	CHECK(files.size() >= 20);
 	int n = 0;
 	for (const std::string &file : files) {
-		std::string name = std::filesystem::path(file).filename().string();
-		std::string codes = name.substr(0, name.find('-'));
-		size_t dot = codes.find('.');
-		ErrorCode expected = CodeNamed(codes.substr(0, dot));
-		ErrorCode expectedListing = dot == std::string::npos ? expected : CodeNamed(codes.substr(dot + 1));
+		std::string name = std::filesystem::u8path(file).filename().generic_u8string();
+		ErrorCode expected, expectedListing;
+		if (!ExpectedCodes(name, expected, expectedListing))
+			continue;
 		Status listed = Run(ListJob{file, AutoArchive()}).status;
 		if (listed.code != expectedListing)
 			fprintf(stderr, "%s: listing ended with %s (%s)\n", name.c_str(), ErrorCodeName(listed.code),
@@ -106,12 +139,17 @@ TEST(HostileLinksAreSkipped)
 	JobOutcome zip = Run(Extraction(Fixtures() + "/hostile/None-zip-symlink-out.zip", PathOf("zip")));
 	CHECK_OK(zip.status);
 	CHECK(TreeOf(PathOf("zip")) == std::vector<std::string>{"file.txt"});
-	CHECK(zip.entries.size() == 2 && zip.entries[0].skipReason == SkipReason::LinkOutside);
+	SkipReason skippedLink = tests::kIsWindows ? SkipReason::SymlinkUnsupported : SkipReason::LinkOutside;
+	CHECK(zip.entries.size() == 2 && zip.entries[0].skipReason == skippedLink);
 
 	JobOutcome tar = Run(Extraction(Fixtures() + "/hostile/None-tar-links.tar.xz", PathOf("tar")));
 	CHECK_OK(tar.status);
-	CHECK(TreeOf(PathOf("tar")) == (std::vector<std::string>{"dir", "dir/file.txt", "hard", "inside"}));
-	CHECK(ReadFile(PathOf("tar/inside")) == "file" && ReadFile(PathOf("tar/hard")) == "file");
+	std::vector<std::string> tree = {"dir", "dir/file.txt", "hard"};
+	if (!tests::kIsWindows)
+		tree.push_back("inside");
+	CHECK(TreeOf(PathOf("tar")) == tree);
+	CHECK(ReadFile(PathOf("tar/hard")) == "file");
+	CHECK(tests::kIsWindows || ReadFile(PathOf("tar/inside")) == "file");
 
 	JobOutcome backslash = Run(Extraction(Fixtures() + "/hostile/None-zip-backslash.zip", PathOf("bs")));
 	CHECK_OK(backslash.status);
@@ -129,7 +167,7 @@ TEST(RarArchivesAreRead)
 		return;
 	int readable = 0, n = 0;
 	for (const std::string &file : files) {
-		std::string name = std::filesystem::path(file).filename().string();
+		std::string name = std::filesystem::u8path(file).filename().generic_u8string();
 		if (name.find(".rar") == std::string::npos)
 			continue;
 		bool isEncrypted = name.find("encrypted") != std::string::npos;
@@ -166,7 +204,7 @@ TEST(ToolOutputIsUnpacked)
 	CHECK(!sample.empty());
 	int unpacked = 0;
 	for (const std::string &file : FilesIn(tool)) {
-		std::string name = std::filesystem::path(file).filename().string();
+		std::string name = std::filesystem::u8path(file).filename().generic_u8string();
 		std::string target = PathOf(name + ".out");
 		Status status;
 		if (name.rfind("sample.bin.", 0) == 0) {
@@ -186,10 +224,10 @@ TEST(ToolOutputIsUnpacked)
 
 TEST(OurOutputGoesToTheTools)
 {
-	if (Fixtures().empty() || !std::filesystem::is_directory(Fixtures() + "/tool"))
+	if (Fixtures().empty() || !std::filesystem::is_directory(std::filesystem::u8path(Fixtures() + "/tool")))
 		return;
 	std::string ours = Fixtures() + "/ours/" + std::to_string(sizeof(void *) * 8);
-	std::filesystem::create_directories(ours);
+	std::filesystem::create_directories(std::filesystem::u8path(ours));
 	std::string sample = Fixtures() + "/sample.bin";
 	for (Codec codec : kAllCodecs) {
 		std::string target = ours + "/sample.bin" + CodecExtension(codec);

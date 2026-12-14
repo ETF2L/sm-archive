@@ -68,7 +68,7 @@ public:
 
 	Status Read(uint8_t *buffer, size_t capacity, size_t &got) override;
 
-	/* fseeko(); the new position in position. */
+	/* fseek() with 64-bit offsets; the new position in position. */
 	Status Seek(int64_t offset, int whence, int64_t &position);
 
 	/* The file's size, -1 if it cannot be told. */

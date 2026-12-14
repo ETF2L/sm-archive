@@ -21,6 +21,20 @@ constexpr int kFilePermissions = 0664;
 constexpr int kExecutablePermissions = 0775;
 constexpr int kDirectoryPermissions = 0775;
 
+/* Names the entry with a path, which is valid UTF-8. libarchive on Windows
+ * converts names through their UTF-16 form (pax, 7z) or takes the UTF-8 one
+ * (zip); a name given only as UTF-8 would go through the system's code page,
+ * which holds few names. update_*_utf8() keeps both forms there, and fails
+ * only at the code page, which nothing here needs. */
+void SetEntryPath(struct archive_entry *entry, const std::string &path)
+{
+#ifdef _WIN32
+	archive_entry_update_pathname_utf8(entry, path.c_str());
+#else
+	archive_entry_set_pathname_utf8(entry, path.c_str());
+#endif
+}
+
 const char *ZipMethodName(ZipMethod method)
 {
 	switch (method) {
@@ -73,7 +87,15 @@ Status SetFormat(struct archive *archive, const WriteOptions &options)
 	if (const auto *zip = std::get_if<ZipWriteOptions>(&options)) {
 		if (archive_write_set_format_zip(archive) != ARCHIVE_OK)
 			return LibarchiveFailure(archive, ErrorCode::Internal);
-		Status status = SetOption(archive, "zip", "compression", ZipMethodName(zip->method));
+		Status status = Status::Ok();
+#ifdef _WIN32
+		/* Names as UTF-8 with the zip's UTF-8 flag rather than in the
+		 * system's code page, which holds few names. (On Linux libarchive
+		 * is built without iconv and refuses the option.) */
+		status = SetOption(archive, "zip", "hdrcharset", "UTF-8");
+#endif
+		if (status.IsOk())
+			status = SetOption(archive, "zip", "compression", ZipMethodName(zip->method));
 		if (status.IsOk() && zip->method != ZipMethod::Store)
 			status = SetOption(archive, "zip", "compression-level", std::to_string(zip->level));
 		return status;
@@ -352,9 +374,9 @@ Status ArchiveWriter::WriteHeader(const std::string &path, int type, int permiss
 	UniqueEntry entry(archive_entry_new());
 	if (!entry)
 		return Status::Fail(ErrorCode::Memory, "libarchive cannot create an entry");
-	archive_entry_set_pathname_utf8(entry.get(), path.c_str());
+	SetEntryPath(entry.get(), path);
 	archive_entry_set_filetype(entry.get(), static_cast<unsigned int>(type));
-	archive_entry_set_perm(entry.get(), static_cast<mode_t>(permissions));
+	archive_entry_set_perm(entry.get(), static_cast<__LA_MODE_T>(permissions));
 	archive_entry_set_size(entry.get(), size);
 	archive_entry_set_mtime(entry.get(), static_cast<time_t>(mtime), 0);
 	if (archive_write_header(m_archive, entry.get()) < ARCHIVE_WARN)

@@ -1,16 +1,11 @@
 /* Copyright 2026 ETF2L Contributors, Dave */
 #include "jobs.h"
 #include "extract.h"
+#include "fs.h"
 #include "paths.h"
-
-#include <dirent.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
-#include <cerrno>
 #include <functional>
 #include <set>
 #include <thread>
@@ -19,10 +14,6 @@ namespace smarchive {
 
 namespace {
 
-constexpr int kExecutableBits = 0111;
-/* As fopen() creates files: read and write for all, less the umask. */
-constexpr mode_t kTempFileMode = 0666;
-constexpr mode_t kStagingDirectoryMode = 0775;
 /* The compressed bytes the tar probe of Auto may read before it gives up.
  * A tar header comes from the first block of a stream; lz4 decodes a
  * compressed block only once it has all of it, and its largest (4 MiB, its
@@ -31,7 +22,7 @@ constexpr size_t kProbeInputLimit = 4 * 1024 * 1024 + 64 * 1024;
 
 Status OpenInputFile(const std::string &path, JobControl &control, std::unique_ptr<FileSource> &source)
 {
-	UniqueFile file(fopen(path.c_str(), "rb"));
+	UniqueFile file = fs::OpenForReading(path);
 	if (!file)
 		return Status::Fail(ErrorCode::OpenInput, "the input cannot be opened");
 	source = std::make_unique<FileSource>(std::move(file), control);
@@ -50,11 +41,10 @@ Status PrepareOutput(const OutputFile &output)
 	return Status::Ok();
 }
 
-Status Publish(const OutputFile &output, const std::string &tempPath)
+/* Puts the temp file the job holds in the output's place. */
+Status Publish(const OutputFile &output, fs::TempLock &lock)
 {
-	fs::RenameResult result = output.overwrite ? fs::RenameReplacing(tempPath, output.path)
-	                                           : fs::RenameIfAbsent(tempPath, output.path);
-	switch (result) {
+	switch (lock.Publish(output.path, output.overwrite)) {
 	case fs::RenameResult::Renamed:      return Status::Ok();
 	case fs::RenameResult::TargetExists: return Status::Fail(ErrorCode::OutputExists, "the output appeared meanwhile");
 	case fs::RenameResult::Failed:       break;
@@ -69,14 +59,13 @@ std::atomic<TempCreatedHook> g_tempCreatedHook{nullptr};
 constexpr int kCreateAttempts = 3;
 constexpr std::chrono::milliseconds kSweepWait{10};
 
-/* Clears path with clear, creates the entry there with create (a
- * descriptor, or -1 with errno set) and locks it. Another job's sweep may
- * lock and delete the entry between its creation and this job's lock; since
- * this job just created it, a lock found on it or a path naming something
- * else by then is such a sweep, and it is created again. Only a path that
- * stays held by another job, or fails to be created, fails the job. */
-Status CreateLocked(const std::string &path, const std::function<bool()> &clear, const std::function<int()> &create,
-                    ErrorCode code, const std::string &what, fs::TempLock &lock, int &descriptor)
+/* Clears the path with clear, then creates and locks the entry there with
+ * create. Another job's sweep may get in between (on Linux it may lock and
+ * delete the entry between its creation and this job's lock); that is
+ * tried again. Only a path that stays held by another job, or fails to be
+ * created, fails the job. */
+Status CreateLocked(const std::function<bool()> &clear, const std::function<fs::CreateResult()> &create,
+                    ErrorCode code, const std::string &what)
 {
 	for (int attempt = 1;; attempt++) {
 		bool isLastAttempt = attempt == kCreateAttempts;
@@ -86,24 +75,17 @@ Status CreateLocked(const std::string &path, const std::function<bool()> &clear,
 			std::this_thread::sleep_for(kSweepWait);
 			continue;
 		}
-		descriptor = create();
-		if (descriptor < 0) {
-			bool isRaced = errno == EEXIST || errno == ENOENT;
-			if (isRaced && !isLastAttempt)
-				continue;
-			return Status::Fail(code, what + " cannot be created");
+		switch (create()) {
+		case fs::CreateResult::Created: return Status::Ok();
+		case fs::CreateResult::Failed:  return Status::Fail(code, what + " cannot be created");
+		case fs::CreateResult::Raced:   break;
+		case fs::CreateResult::Held:
+			if (!isLastAttempt)
+				std::this_thread::sleep_for(kSweepWait);
+			break;
 		}
-		if (TempCreatedHook hook = g_tempCreatedHook.load())
-			hook(path);
-		fs::TempLock::Result taken = lock.Take(descriptor, path);
-		if (taken == fs::TempLock::Result::Taken)
-			return Status::Ok();
-		close(descriptor);
-		descriptor = -1;
 		if (isLastAttempt)
-			return Status::Fail(code, what + " was swept by another job each time it was created");
-		if (taken == fs::TempLock::Result::Held)
-			std::this_thread::sleep_for(kSweepWait);
+			return Status::Fail(code, what + " was in the way or swept by another job each time it was created");
 	}
 }
 
@@ -113,23 +95,9 @@ Status CreateLocked(const std::string &path, const std::function<bool()> &clear,
 Status CreateTempFile(const OutputFile &output, const std::string &tempPath, fs::TempLock &lock, UniqueFile &file)
 {
 	fs::RemoveAbandonedTemps(output.path);
-	int descriptor = -1;
-	Status status = CreateLocked(
-		tempPath, [&tempPath] { return fs::RemoveAbandonedFile(tempPath); },
-		[&tempPath] {
-			return open(tempPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, kTempFileMode);
-		},
-		ErrorCode::OpenOutput, "the temp file", lock, descriptor);
-	if (!status.IsOk())
-		return status;
-	file.reset(fdopen(descriptor, "wb"));
-	if (!file) {
-		close(descriptor);
-		/* Locked, so the path is still this job's. */
-		unlink(tempPath.c_str());
-		return Status::Fail(ErrorCode::OpenOutput, "the temp file cannot be created");
-	}
-	return Status::Ok();
+	return CreateLocked([&tempPath] { return fs::RemoveAbandonedFile(tempPath); },
+	                    [&] { return fs::CreateLockedFile(tempPath, lock, file, g_tempCreatedHook.load()); },
+	                    ErrorCode::OpenOutput, "the temp file");
 }
 
 /* Lets write fill the temp file of the job id through a sink, then puts it
@@ -148,9 +116,9 @@ Status WriteThroughTemp(const OutputFile &output, JobId id, JobControl &control,
 	if (status.IsOk())
 		status = sink.Finish();
 	if (status.IsOk())
-		status = Publish(output, tempPath);
+		status = Publish(output, lock);
 	if (!status.IsOk())
-		unlink(tempPath.c_str());
+		lock.Delete();
 	return status;
 }
 
@@ -454,14 +422,14 @@ private:
 		                       input.container == Container::Tar || input.container == Container::Zip};
 		status = ExtractEntries(*input.reader, request, control, outcome.entries);
 		if (status.IsOk()) {
-			fs::RenameResult renamed = fs::RenameIfAbsent(stagingPath, job.targetPath);
+			fs::RenameResult renamed = lock.Publish(job.targetPath, false);
 			if (renamed == fs::RenameResult::TargetExists)
 				status = Status::Fail(ErrorCode::OutputExists, "the target directory appeared meanwhile");
 			else if (renamed == fs::RenameResult::Failed)
 				status = Status::Fail(ErrorCode::Rename, "the staging directory cannot be renamed onto the target");
 		}
 		if (!status.IsOk())
-			fs::RemoveTree(stagingPath);
+			lock.Delete();
 		return status;
 	}
 
@@ -471,25 +439,9 @@ private:
 	static Status CreateStagingDirectory(const std::string &path, const std::string &targetPath, fs::TempLock &lock)
 	{
 		fs::RemoveAbandonedTemps(targetPath);
-		int descriptor = -1;
-		Status status = CreateLocked(
-			path, [&path] { return fs::RemoveIfAbandoned(path); },
-			[&path] {
-				if (mkdir(path.c_str(), kStagingDirectoryMode) != 0)
-					return -1;
-				int descriptor = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-				if (descriptor < 0) {
-					/* Not left behind unlocked; the failure is the open's. */
-					int openError = errno;
-					rmdir(path.c_str());
-					errno = openError;
-				}
-				return descriptor;
-			},
-			ErrorCode::CreatePath, "the staging directory", lock, descriptor);
-		if (descriptor >= 0)
-			close(descriptor);
-		return status;
+		return CreateLocked([&path] { return fs::RemoveIfAbandoned(path); },
+		                    [&] { return fs::CreateLockedDirectory(path, lock, g_tempCreatedHook.load()); },
+		                    ErrorCode::CreatePath, "the staging directory");
 	}
 
 	Status Run(const ReadEntryJob &job, JobOutcome &outcome)
@@ -577,20 +529,21 @@ private:
 	                bool isNamedByPlugin, std::vector<PlannedEntry> &plan, std::vector<EntryRecord> &records,
 	                std::set<std::string> &archivePaths)
 	{
-		struct stat info;
-		if (lstat(diskPath.c_str(), &info) != 0)
+		fs::EntryInfo info;
+		if (!fs::Inspect(diskPath, info))
 			return Status::Fail(ErrorCode::OpenInput, "the source \"" + archivePath + "\" does not exist");
-		bool isDirectory = S_ISDIR(info.st_mode);
-		if (isNamedByPlugin && isDirectory != isDirectoryExpected && !S_ISLNK(info.st_mode))
+		bool isDirectory = info.kind == fs::EntryKind::Directory;
+		bool isSymlink = info.kind == fs::EntryKind::Symlink;
+		if (isNamedByPlugin && isDirectory != isDirectoryExpected && !isSymlink)
 			return Status::Fail(ErrorCode::OpenInput, isDirectoryExpected ? "a source directory is no directory"
 			                                                              : "a source file is a directory");
 
 		EntryRecord record;
 		record.path = archivePath;
-		record.mtime = static_cast<int64_t>(info.st_mtime);
-		if (S_ISLNK(info.st_mode) || (!isDirectory && !S_ISREG(info.st_mode))) {
-			record.type = S_ISLNK(info.st_mode) ? EntryType::Symlink : EntryType::Other;
-			record.skipReason = S_ISLNK(info.st_mode) ? SkipReason::SourceSymlink : SkipReason::SpecialFile;
+		record.mtime = info.mtime;
+		if (isSymlink || info.kind == fs::EntryKind::Other) {
+			record.type = isSymlink ? EntryType::Symlink : EntryType::Other;
+			record.skipReason = isSymlink ? SkipReason::SourceSymlink : SkipReason::SpecialFile;
 			records.push_back(std::move(record));
 			return Status::Ok();
 		}
@@ -600,8 +553,8 @@ private:
 		PlannedEntry planned{diskPath, archivePath, isDirectory, 0, false, record.mtime};
 		record.isWritten = true;
 		if (!isDirectory) {
-			planned.size = static_cast<int64_t>(info.st_size);
-			planned.isExecutable = (info.st_mode & kExecutableBits) != 0;
+			planned.size = info.size;
+			planned.isExecutable = info.isExecutable;
 			record.size = planned.size;
 			record.isExecutable = planned.isExecutable;
 			plan.push_back(planned);
@@ -643,15 +596,8 @@ private:
 	/* The names in a directory, sorted, so archives come out the same. */
 	static Status ListDirectory(const std::string &path, std::vector<std::string> &names)
 	{
-		DIR *directory = opendir(path.c_str());
-		if (!directory)
+		if (!fs::ListDirectory(path, names))
 			return Status::Fail(ErrorCode::OpenInput, "a source directory cannot be read");
-		while (struct dirent *entry = readdir(directory)) {
-			std::string name = entry->d_name;
-			if (name != "." && name != "..")
-				names.push_back(name);
-		}
-		closedir(directory);
 		std::sort(names.begin(), names.end());
 		return Status::Ok();
 	}

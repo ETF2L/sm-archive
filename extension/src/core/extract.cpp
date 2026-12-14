@@ -1,11 +1,7 @@
 /* Copyright 2026 ETF2L Contributors, Dave */
 #include "extract.h"
+#include "fs.h"
 #include "paths.h"
-
-#include <errno.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <map>
@@ -15,8 +11,6 @@ namespace smarchive {
 
 namespace {
 
-constexpr mode_t kFileMode = 0664;
-constexpr mode_t kExecutableMode = 0775;
 /* As the kernel's limit of symlinks followed in one lookup. */
 constexpr int kMaxLinkHops = 40;
 
@@ -103,18 +97,6 @@ std::string JoinParts(const std::vector<std::string> &parts)
 	return joined;
 }
 
-void SetTimes(int descriptor, const char *path, int64_t mtime, int flags)
-{
-	if (mtime == 0)
-		return;
-	time_t seconds = static_cast<time_t>(mtime);
-	struct timespec times[2] = {{seconds, 0}, {seconds, 0}};
-	if (descriptor >= 0)
-		futimens(descriptor, times);
-	else
-		utimensat(AT_FDCWD, path, times, flags);
-}
-
 /* The tree being extracted, as the kernel will see it: which paths are
  * symlinks (to which resolved paths) and which are regular files this job
  * wrote. Paths are relative to the staging directory and never contain a
@@ -191,7 +173,7 @@ public:
 	void ApplyDirectoryTimes() const
 	{
 		for (auto it = m_directoryTimes.rbegin(); it != m_directoryTimes.rend(); ++it)
-			SetTimes(-1, OnDisk(it->first).c_str(), it->second, 0);
+			fs::SetModifiedTime(OnDisk(it->first), it->second);
 	}
 
 private:
@@ -254,6 +236,18 @@ private:
 		return Status::Ok();
 	}
 
+	/* Every part of a path written must be a name this system allows; on
+	 * Windows "nul" or "a:b" would reach a device or a hidden stream. An
+	 * entry that is skipped is not judged. */
+	static Status CheckSystemName(const std::string &path)
+	{
+		for (const std::string &part : SplitOnSlash(path))
+			if (!IsSystemFileName(part))
+				return Status::Fail(ErrorCode::EntryName, "the entry \"" + path +
+				                                              "\" cannot be a file name here: " + kSystemFileNameRule);
+		return Status::Ok();
+	}
+
 	Status Write(const RawEntry &raw, EntryRecord &record)
 	{
 		switch (raw.type) {
@@ -272,6 +266,9 @@ private:
 	 * must not exist yet. */
 	Status PlaceNew(const std::string &path, std::string &resolved)
 	{
+		Status status = CheckSystemName(path);
+		if (!status.IsOk())
+			return status;
 		if (!m_tree.Resolve(path, true, resolved))
 			return Status::Fail(ErrorCode::UnsafeEntry, "the entry \"" + path + "\" leads out of the target");
 		if (m_tree.IsSymlink(resolved) || fs::Exists(m_tree.OnDisk(resolved)))
@@ -287,20 +284,22 @@ private:
 		Status status = PlaceNew(record.path, resolved);
 		if (!status.IsOk())
 			return status;
-		std::string disk = m_tree.OnDisk(resolved);
-		mode_t mode = record.isExecutable ? kExecutableMode : kFileMode;
-		int descriptor = open(disk.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
-		if (descriptor < 0)
+		UniqueFile file = fs::CreateNewFile(m_tree.OnDisk(resolved), record.isExecutable);
+		if (!file)
 			return Status::Fail(ErrorCode::OpenOutput, "\"" + record.path + "\" cannot be created");
 		m_tree.AddFile(resolved);
 
 		m_control.BeginEntryData();
 		int64_t written = 0;
-		status = CopyData(descriptor, record.path, written);
+		status = CopyData(file.get(), record.path, written);
 		m_control.FinishEntry();
+		/* A failed flush drops what was buffered, so the close after it
+		 * would report nothing. */
+		if (status.IsOk() && fflush(file.get()) != 0)
+			status = Status::Fail(ErrorCode::Write, "writing \"" + record.path + "\" failed");
 		if (status.IsOk())
-			SetTimes(descriptor, nullptr, record.mtime, 0);
-		if (close(descriptor) != 0 && status.IsOk())
+			fs::SetModifiedTime(file.get(), record.mtime);
+		if (fclose(file.release()) != 0 && status.IsOk())
 			status = Status::Fail(ErrorCode::Write, "writing \"" + record.path + "\" failed");
 		if (!status.IsOk())
 			return status;
@@ -311,7 +310,7 @@ private:
 		return Status::Ok();
 	}
 
-	Status CopyData(int descriptor, const std::string &path, int64_t &written)
+	Status CopyData(FILE *file, const std::string &path, int64_t &written)
 	{
 		std::vector<uint8_t> buffer(kChunkSize);
 		for (;;) {
@@ -325,22 +324,17 @@ private:
 			status = m_control.CountWritten(got);
 			if (!status.IsOk())
 				return status;
-			const uint8_t *data = buffer.data();
-			while (got > 0) {
-				ssize_t result = write(descriptor, data, got);
-				if (result < 0 && errno == EINTR)
-					continue;
-				if (result <= 0)
-					return Status::Fail(ErrorCode::Write, "writing \"" + path + "\" failed");
-				data += result;
-				got -= static_cast<size_t>(result);
-				written += result;
-			}
+			if (fwrite(buffer.data(), 1, got, file) != got)
+				return Status::Fail(ErrorCode::Write, "writing \"" + path + "\" failed");
+			written += static_cast<int64_t>(got);
 		}
 	}
 
 	Status WriteDirectory(EntryRecord &record)
 	{
+		Status status = CheckSystemName(record.path);
+		if (!status.IsOk())
+			return status;
 		std::string resolved;
 		if (!m_tree.Resolve(record.path, false, resolved))
 			return Status::Fail(ErrorCode::UnsafeEntry, "the entry \"" + record.path + "\" leads out of the target");
@@ -366,6 +360,10 @@ private:
 
 	Status WriteSymlink(EntryRecord &record)
 	{
+		if (!fs::kCreatesSymlinks) {
+			record.skipReason = SkipReason::SymlinkUnsupported;
+			return Status::Ok();
+		}
 		std::string resolved;
 		Status status = PlaceNew(record.path, resolved);
 		if (!status.IsOk())
@@ -375,10 +373,10 @@ private:
 			return Status::Ok();
 		}
 		std::string disk = m_tree.OnDisk(resolved);
-		if (symlink(record.linkTarget.c_str(), disk.c_str()) != 0)
+		if (!fs::CreateSymlink(record.linkTarget, disk))
 			return Status::Fail(ErrorCode::Write, "the symlink \"" + record.path + "\" cannot be created");
 		m_tree.AddSymlink(resolved, record.linkTarget);
-		SetTimes(-1, disk.c_str(), record.mtime, AT_SYMLINK_NOFOLLOW);
+		fs::SetModifiedTime(disk, record.mtime);
 		record.isWritten = true;
 		return Status::Ok();
 	}
@@ -397,7 +395,7 @@ private:
 			record.skipReason = SkipReason::LinkTargetMissing;
 			return Status::Ok();
 		}
-		if (link(m_tree.OnDisk(resolvedTarget).c_str(), m_tree.OnDisk(resolved).c_str()) != 0)
+		if (!fs::CreateHardlink(m_tree.OnDisk(resolvedTarget), m_tree.OnDisk(resolved)))
 			return Status::Fail(ErrorCode::Write, "the hardlink \"" + record.path + "\" cannot be created");
 		m_tree.AddFile(resolved);
 		record.isWritten = true;

@@ -1,7 +1,6 @@
 /* Copyright 2026 ETF2L Contributors, Dave */
 #include "stream.h"
-
-#include <sys/stat.h>
+#include "fs.h"
 
 #include <cstring>
 
@@ -18,18 +17,15 @@ Status FileSource::Read(uint8_t *buffer, size_t capacity, size_t &got)
 
 Status FileSource::Seek(int64_t offset, int whence, int64_t &position)
 {
-	if (fseeko(m_file.get(), static_cast<off_t>(offset), whence) != 0)
+	if (!fs::Seek(m_file.get(), offset, whence))
 		return Status::Fail(ErrorCode::Read, "seeking in the input failed");
-	position = static_cast<int64_t>(ftello(m_file.get()));
+	position = fs::Tell(m_file.get());
 	return Status::Ok();
 }
 
 int64_t FileSource::Size() const
 {
-	struct stat info;
-	if (fstat(fileno(m_file.get()), &info) != 0)
-		return -1;
-	return static_cast<int64_t>(info.st_size);
+	return fs::SizeOf(m_file.get());
 }
 
 Status FileSource::Peek(uint8_t *buffer, size_t capacity, size_t &got)

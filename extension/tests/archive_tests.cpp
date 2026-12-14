@@ -9,16 +9,19 @@
 
 #include <archive.h>
 #include <archive_entry.h>
-#include <fcntl.h>
-#include <sys/stat.h>
+
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #include <filesystem>
+#include <fstream>
 #include <memory>
 
 using namespace smarchive;
 using tests::AutoArchive;
 using tests::Exists;
+using tests::kIsWindows;
 using tests::kTestJobId;
 using tests::Output;
 using tests::PathOf;
@@ -49,9 +52,14 @@ std::string WriteRawTar(const std::string &name, const std::vector<RawTarEntry> 
 	archive_write_open_filename(archive, path.c_str());
 	for (const RawTarEntry &raw : entries) {
 		struct archive_entry *entry = archive_entry_new();
+#ifdef _WIN32
+		/* A narrow name is in the system's code page there. */
+		archive_entry_set_pathname_utf8(entry, raw.name.c_str());
+#else
 		archive_entry_copy_pathname(entry, raw.name.c_str());
+#endif
 		archive_entry_set_filetype(entry, raw.type);
-		archive_entry_set_perm(entry, static_cast<mode_t>(raw.permissions));
+		archive_entry_set_perm(entry, static_cast<__LA_MODE_T>(raw.permissions));
 		archive_entry_set_mtime(entry, 1700000000, 0);
 		if (raw.isHardlink)
 			archive_entry_copy_hardlink(entry, raw.link.c_str());
@@ -68,7 +76,9 @@ std::string WriteRawTar(const std::string &name, const std::vector<RawTarEntry> 
 	return path;
 }
 
-/* A source tree: files, an executable, a nested directory and a symlink. */
+/* A source tree: files, an executable (not on Windows), a nested
+ * directory and a link: to a file on Linux, a junction to a directory on
+ * Windows (where a symlink needs a privilege). */
 std::string MakeSourceTree()
 {
 	std::string root = PathOf("source");
@@ -76,9 +86,13 @@ std::string MakeSourceTree()
 	WriteFile(root + "/addons/sourcemod/scripting/x.sp", tests::SampleText(5000));
 	WriteFile(root + "/README.md", "readme");
 	WriteFile(root + "/tools/run.sh", "#!/bin/sh\n");
-	chmod((root + "/tools/run.sh").c_str(), 0755);
-	std::filesystem::create_directories(root + "/empty");
+	tests::MakeExecutable(root + "/tools/run.sh");
+	std::filesystem::create_directories(std::filesystem::u8path(root + "/empty"));
+#ifdef _WIN32
+	CHECK(Exists(root + "/link") || tests::MakeDirectoryLink(root + "/empty", root + "/link"));
+#else
 	symlink("README.md", (root + "/link").c_str());
+#endif
 	return root;
 }
 
@@ -146,16 +160,15 @@ TEST(EveryContainerRoundTrips)
 		CHECK(listed.container == ContainerOf(options));
 		CHECK(listed.entries.size() == kExtractedTree.size());
 		const EntryRecord *script = Find(listed.entries, "release/tools/run.sh");
-		CHECK(script && script->isExecutable && script->size == 10);
+		CHECK(script && script->isExecutable == !kIsWindows && script->size == 10);
 
 		std::string target = PathOf(name + ".out");
 		JobOutcome extracted = Run(Extraction(archive, target));
 		CHECK_OK(extracted.status);
 		CHECK(TreeOf(target) == kExtractedTree);
 		CHECK(ReadFile(target + "/release/addons/sourcemod/scripting/x.sp") == tests::SampleText(5000));
-		struct stat info;
-		CHECK(stat((target + "/release/tools/run.sh").c_str(), &info) == 0 && (info.st_mode & 0100) != 0);
-		CHECK(stat((target + "/release/README.md").c_str(), &info) == 0 && (info.st_mode & 0111) == 0);
+		CHECK(tests::IsExecutable(target + "/release/tools/run.sh") == !kIsWindows);
+		CHECK(!tests::IsExecutable(target + "/release/README.md"));
 	}
 }
 
@@ -163,15 +176,16 @@ TEST(CreatedArchivesKeepTheSourceTimes)
 {
 	std::string root = PathOf("timed");
 	WriteFile(root + "/a.txt", "a");
-	struct timespec times[2] = {{1600000000, 0}, {1600000000, 0}};
-	utimensat(AT_FDCWD, (root + "/a.txt").c_str(), times, 0);
+	fs::SetModifiedTime(root + "/a.txt", 1600000000);
 	std::string archive = PathOf("timed.tar.gz");
 	CHECK_OK(Run(CreateJob{{ArchiveSource{root + "/a.txt", "a.txt", false}}, TarWriteOptions{GzipOptions{}},
 	                       Output(archive)}).status);
+	JobOutcome listed = Run(ListJob{archive, AutoArchive()});
+	CHECK(listed.entries.size() == 1 && listed.entries[0].mtime == 1600000000);
 	std::string target = PathOf("timed.out");
 	CHECK_OK(Run(Extraction(archive, target)).status);
-	struct stat info;
-	CHECK(stat((target + "/a.txt").c_str(), &info) == 0 && info.st_mtime == 1600000000);
+	fs::EntryInfo info;
+	CHECK(fs::Inspect(target + "/a.txt", info) && info.mtime == 1600000000);
 }
 
 TEST(TwoSourcesForOnePathFail)
@@ -187,6 +201,17 @@ TEST(TwoSourcesForOnePathFail)
 
 TEST(CreatedArchivesHoldOnlyNamesThatComeBack)
 {
+#ifdef _WIN32
+	/* Windows names are UTF-16 and may hold a surrogate without its other
+	 * half, which no UTF-8 name can stand for. */
+	std::string root = PathOf("odd");
+	std::filesystem::create_directories(std::filesystem::u8path(root));
+	std::ofstream(std::filesystem::u8path(root) / std::wstring(L"caf\xd800.txt")) << "odd";
+	std::string archive = PathOf("odd.tar");
+	CHECK_CODE(Run(CreateJob{{ArchiveSource{root, "", true}}, TarWriteOptions{}, Output(archive)}).status,
+	           ErrorCode::EntryName);
+	CHECK(!Exists(archive));
+#else
 	/* "\\" separates parts when an archive is read; a name that is not
 	 * UTF-8 fails every read. */
 	const char *names[] = {"back\\slash.txt", "caf\xe9.txt"};
@@ -198,6 +223,7 @@ TEST(CreatedArchivesHoldOnlyNamesThatComeBack)
 		           ErrorCode::EntryName);
 		CHECK(!Exists(archive));
 	}
+#endif
 }
 
 namespace {
@@ -206,8 +232,9 @@ namespace {
 std::vector<std::string> g_created;
 std::vector<std::unique_ptr<fs::TempLock>> g_heldBySweeper;
 
+#ifndef _WIN32
 /* A concurrent job's sweep of the first fresh entry, before its job locks
- * it. */
+ * it (on Linux a job creates and then locks). */
 void SweepTheFirst(const std::string &path)
 {
 	g_created.push_back(path);
@@ -223,8 +250,32 @@ void HoldEvery(const std::string &path)
 	tests::HoldTemp(*g_heldBySweeper.back(), path);
 }
 
+/* A concurrent job that replaces the first fresh entry with a file of its
+ * own before its job locks it. */
+void ReplaceTheFirst(const std::string &path)
+{
+	g_created.push_back(path);
+	if (g_created.size() != 1)
+		return;
+	WriteFile(path + ".new", "someone else's");
+	std::filesystem::rename(path + ".new", path);
+}
+#else
+/* A concurrent job that tries to take or sweep every fresh entry: on
+ * Windows a job creates it locked. */
+void TrySweeping(const std::string &path)
+{
+	g_created.push_back(path);
+	fs::TempLock lock;
+	CHECK(!tests::HoldTemp(lock, path));
+	CHECK(!fs::RemoveIfAbandoned(path));
+	CHECK(Exists(path));
+}
+#endif
+
 } // namespace
 
+#ifndef _WIN32
 TEST(ASweptFreshTempIsCreatedAgain)
 {
 	std::string input = PathOf("sweep.txt");
@@ -251,6 +302,37 @@ TEST(ASweptFreshTempIsCreatedAgain)
 	g_heldBySweeper.clear();
 	g_created.clear();
 }
+
+TEST(AReplacedFreshTempIsCreatedAgain)
+{
+	/* A lock is only taken on what the path still names. */
+	std::string input = PathOf("replace.txt");
+	WriteFile(input, "data");
+	SetTempCreatedHook(ReplaceTheFirst);
+	CHECK_OK(Run(CodecFileJob{tests::Compress(GzipOptions{}), input, Output(PathOf("replace.gz"))}).status);
+	SetTempCreatedHook(nullptr);
+	CHECK(g_created.size() == 2);
+	JobOutcome unpacked = Run(CodecFileJob{tests::Decompress(std::nullopt), PathOf("replace.gz"), Output(PathOf("replace.out"))});
+	CHECK_OK(unpacked.status);
+	CHECK(ReadFile(PathOf("replace.out")) == "data");
+	g_created.clear();
+}
+#else
+TEST(AFreshTempIsLockedFromItsCreation)
+{
+	std::string input = PathOf("sweep.txt");
+	WriteFile(input, "data");
+	std::string archive = PathOf("sweep.tar");
+	CHECK_OK(Create(MakeSourceTree(), TarWriteOptions{}, archive).status);
+	SetTempCreatedHook(TrySweeping);
+	CHECK_OK(Run(CodecFileJob{tests::Compress(GzipOptions{}), input, Output(PathOf("sweep.gz"))}).status);
+	CHECK(g_created.size() == 1 && Exists(PathOf("sweep.gz")));
+	CHECK_OK(Run(Extraction(archive, PathOf("sweep.out"))).status);
+	CHECK(g_created.size() == 2 && TreeOf(PathOf("sweep.out")) == kExtractedTree);
+	SetTempCreatedHook(nullptr);
+	g_created.clear();
+}
+#endif
 
 namespace {
 
@@ -403,6 +485,9 @@ TEST(BackslashesSeparateParts)
 	CHECK(ReadFile(target + "/addons/sourcemod/x.smx") == "smx");
 }
 
+/* On Windows libarchive reads a name an archive does not mark as UTF-8 in
+ * the system's code page, so the bytes below are a valid name there. */
+#ifndef _WIN32
 TEST(InvalidNamesFail)
 {
 	std::string archive = WriteRawTar("latin1.tar", {{"caf\xe9.txt", AE_IFREG, "x"}});
@@ -410,6 +495,7 @@ TEST(InvalidNamesFail)
 	CHECK_CODE(Run(Extraction(archive, PathOf("latin1.out"))).status, ErrorCode::EntryName);
 	CHECK(!Exists(PathOf("latin1.out")));
 }
+#endif
 
 TEST(DuplicatePathsFail)
 {
@@ -419,6 +505,7 @@ TEST(DuplicatePathsFail)
 	CHECK(!Exists(PathOf("dup.out")));
 }
 
+#ifndef _WIN32
 TEST(SymlinksStayInside)
 {
 	std::string archive = WriteRawTar("links.tar", {
@@ -445,7 +532,9 @@ TEST(SymlinksStayInside)
 		CHECK(!Exists(target + "/" + name));
 	}
 }
+#endif
 
+#ifndef _WIN32
 TEST(ALaterLinkCannotLeadAnEarlierOneOut)
 {
 	/* Each first link stays inside when it is created; the later ones make
@@ -464,7 +553,9 @@ TEST(ALaterLinkCannotLeadAnEarlierOneOut)
 		CHECK(!Exists(UniqueTempPath(target, kTestJobId)));
 	}
 }
+#endif
 
+#ifndef _WIN32
 TEST(WritingThroughALinkOutsideIsImpossible)
 {
 	/* The link is skipped, so the file goes into a real directory "out". */
@@ -486,6 +577,7 @@ TEST(WritingThroughALinkOutsideIsImpossible)
 	CHECK_CODE(Run(Extraction(colliding, PathOf("collide.out"))).status, ErrorCode::UnsafeEntry);
 	CHECK(!Exists(PathOf("collide.out")));
 }
+#endif
 
 TEST(HardlinksOnlyToExtractedFiles)
 {
@@ -619,3 +711,97 @@ TEST(TruncatedArchivesFail)
 	CHECK_CODE(Run(Extraction(PathOf("truncated.zip"), PathOf("z.out"))).status, ErrorCode::Corrupt);
 	CHECK(!Exists(PathOf("z.out")));
 }
+
+#ifdef _WIN32
+/* libarchive on Windows takes names through their UTF-16 form, zip names
+ * as UTF-8 with the zip's flag. */
+TEST(UnicodeNamesRoundTrip)
+{
+	std::string root = PathOf("unicode");
+	/* "grüße", the euro sign and a character beyond the BMP (a surrogate pair in UTF-16). */
+	std::string name = "gr\xc3\xbc\xc3\x9f" "e-\xe2\x82\xac-\xf0\x9f\x8e\xae.txt";
+	WriteFile(root + "/" + name, "hello");
+	for (const auto &[file, options] : std::vector<std::pair<std::string, WriteOptions>>{
+		     {"unicode.zip", ZipWriteOptions{}}, {"unicode.tar", TarWriteOptions{}}, {"unicode.7z", SevenZipWriteOptions{}}}) {
+		std::string archive = PathOf(file);
+		CHECK_OK(Run(CreateJob{{ArchiveSource{root, "", true}}, options, Output(archive)}).status);
+		JobOutcome listed = Run(ListJob{archive, AutoArchive()});
+		CHECK_OK(listed.status);
+		CHECK(listed.entries.size() == 1 && listed.entries[0].path == name);
+		std::string target = PathOf(file + ".out");
+		CHECK_OK(Run(Extraction(archive, target)).status);
+		CHECK(ReadFile(target + "/" + name) == "hello");
+	}
+}
+
+TEST(SymlinksAreNotCreatedOnWindows)
+{
+	std::string archive = WriteRawTar("links.tar", {
+		{"docs/README", AE_IFREG, "readme"},
+		{"README", AE_IFLNK, "", "docs/README"},
+		{"up", AE_IFLNK, "", "../outside"},
+		{"docslink", AE_IFLNK, "", "docs"},
+		{"docslink/through.txt", AE_IFREG, "through"},
+	});
+	std::string target = PathOf("links.out");
+	JobOutcome outcome = Run(Extraction(archive, target));
+	CHECK_OK(outcome.status);
+	for (const char *name : {"README", "up", "docslink"}) {
+		const EntryRecord *link = Find(outcome.entries, name);
+		CHECK(link && link->type == EntryType::Symlink && !link->isWritten &&
+		      link->skipReason == SkipReason::SymlinkUnsupported);
+	}
+	/* With the link skipped, "docslink" is a plain directory. */
+	CHECK(TreeOf(target) == (std::vector<std::string>{"docs", "docs/README", "docslink", "docslink/through.txt"}));
+}
+
+TEST(NamesWindowsRefusesFailExtraction)
+{
+	for (const char *name : {"nul", "dir/CON.txt", "Aux .log", "com1", "LPT9.log", "COM\xc2\xb9", "a:b",
+	                         "stream.txt:hidden", "trailing.", "trailing ", "what?", "pipe|", "tab\tname"}) {
+		std::string archive = WriteRawTar("refused.tar", {{"ok.txt", AE_IFREG, "ok"}, {name, AE_IFREG, "x"}});
+		CHECK_OK(Run(ListJob{archive, AutoArchive()}).status);
+		std::string target = PathOf("refused.out");
+		Status status = Run(Extraction(archive, target)).status;
+		if (status.code != ErrorCode::EntryName)
+			fprintf(stderr, "\"%s\" was extracted: %s\n", name, status.message.c_str());
+		CHECK_CODE(status, ErrorCode::EntryName);
+		CHECK(!Exists(target));
+		CHECK(!Exists(UniqueTempPath(target, kTestJobId)));
+	}
+	/* Names that only look alike are fine. */
+	std::string archive = WriteRawTar("alike.tar", {
+		{"console.txt", AE_IFREG, "a"}, {"com10", AE_IFREG, "b"}, {"nul_x", AE_IFREG, "c"}, {".hidden", AE_IFREG, "d"},
+	});
+	CHECK_OK(Run(Extraction(archive, PathOf("alike.out"))).status);
+	CHECK(TreeOf(PathOf("alike.out")) == (std::vector<std::string>{".hidden", "com10", "console.txt", "nul_x"}));
+}
+
+TEST(NamesDifferingInCaseCollideOnWindows)
+{
+	std::string archive = WriteRawTar("case.tar", {{"Readme.txt", AE_IFREG, "1"}, {"README.TXT", AE_IFREG, "2"}});
+	CHECK_OK(Run(ListJob{archive, AutoArchive()}).status);
+	CHECK_CODE(Run(Extraction(archive, PathOf("case.out"))).status, ErrorCode::UnsafeEntry);
+	CHECK(!Exists(PathOf("case.out")));
+}
+
+TEST(DeepTreesPassMaxPath)
+{
+	std::string deep;
+	for (int i = 0; i < 30; i++)
+		deep = JoinPath(deep, "directory-" + std::to_string(i));
+	CHECK(deep.size() > 300);
+	std::string archive = WriteRawTar("deep.tar", {{deep + "/file.txt", AE_IFREG, "deep"}});
+	std::string target = PathOf("deep.out");
+	CHECK_OK(Run(Extraction(archive, target)).status);
+	CHECK(fs::Exists(target + "/" + deep + "/file.txt"));
+
+	std::string again = PathOf("deep-again.zip");
+	CHECK_OK(Run(CreateJob{{ArchiveSource{target, "", true}}, ZipWriteOptions{}, Output(again)}).status);
+	JobOutcome read = Run(ReadEntryJob{again, AutoArchive(), deep + "/file.txt"});
+	CHECK_OK(read.status);
+	CHECK(std::string(read.bytes.begin(), read.bytes.end()) == "deep");
+	fs::RemoveTree(target);
+	CHECK(!fs::Exists(target));
+}
+#endif

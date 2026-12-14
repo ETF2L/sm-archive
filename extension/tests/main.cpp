@@ -10,7 +10,6 @@
 #include "support.h"
 
 #include <stdlib.h>
-#include <unistd.h>
 
 #include <filesystem>
 
@@ -33,21 +32,25 @@ int &Failures()
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, nullptr, _IONBF, 0);
+	/* Paths in the core's form: UTF-8 with "/". */
 	if (argc > 1)
-		tests::SetFixtures(argv[1]);
-	std::filesystem::path root = std::filesystem::temp_directory_path() / ("smarchive-tests-" + std::to_string(getpid()));
-	std::filesystem::remove_all(root);
+		tests::SetFixtures(std::filesystem::path(argv[1]).generic_u8string());
+	std::filesystem::path root =
+		std::filesystem::temp_directory_path() / ("smarchive-tests-" + std::to_string(tests::ProcessId()));
+	/* The core's own deletion, which also takes paths beyond Windows'
+	 * MAX_PATH. */
+	smarchive::fs::RemoveTree(root.generic_u8string());
 	std::filesystem::create_directories(root);
 
 	for (const tests::TestCase &test : tests::Registry()) {
 		std::filesystem::path directory = root / test.name;
 		std::filesystem::create_directories(directory);
-		tests::SetWorkDirectory(directory.string());
+		tests::SetWorkDirectory(directory.generic_u8string());
 		int before = tests::Failures();
 		test.body();
 		printf("%-48s %s\n", test.name, tests::Failures() == before ? "ok" : "FAILED");
 	}
-	std::filesystem::remove_all(root);
+	smarchive::fs::RemoveTree(root.generic_u8string());
 	printf("%d check(s) failed\n", tests::Failures());
 	return tests::Failures() == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

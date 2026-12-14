@@ -8,6 +8,7 @@
 #include <lz4.h>
 #include <lz4frame.h>
 
+#include <cstddef>
 #include <cstring>
 #include <vector>
 
@@ -19,9 +20,15 @@ namespace {
 /* The input taken per LZ4F_compressUpdate(); its bound sizes the buffer. */
 constexpr size_t kEncoderInputStep = 64 * 1024;
 
+/* LZ4F's error code: a failed call returns its negation as a size_t. */
+int Lz4ErrorCode(size_t result)
+{
+	return static_cast<int>(-static_cast<std::ptrdiff_t>(result));
+}
+
 Status Lz4Failure(size_t result, ErrorCode code)
 {
-	return Status::Fail(code, std::string("lz4: ") + LZ4F_getErrorName(result), static_cast<int>(-result));
+	return Status::Fail(code, std::string("lz4: ") + LZ4F_getErrorName(result), Lz4ErrorCode(result));
 }
 
 /* LZ4F's compressor writes whole blocks and needs room for its worst case,
@@ -117,7 +124,7 @@ public:
 		if (LZ4F_isError(hint)) {
 			if (m_hasFinishedAFrame && m_isAtFrameEnd)
 				return Status::Fail(ErrorCode::TrailingData, "data that is no lz4 frame follows the last frame",
-				                    static_cast<int>(-hint));
+				                    Lz4ErrorCode(hint));
 			return Lz4Failure(hint, ErrorCode::Corrupt);
 		}
 		step.consumed = consumed;

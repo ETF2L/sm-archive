@@ -27,7 +27,9 @@
  * encrypted entries fail the job; symlinks are created only when they lead
  * to a place inside targetDir (judged again once every entry is written: a
  * symlink a later one made lead out fails the job), hardlinks only to files
- * the job extracted, and devices, FIFOs and sockets never. Limits
+ * the job extracted, and devices, FIFOs and sockets never. On Windows
+ * symlinks are never created, and names Windows refuses (device names such
+ * as "nul", ":", names ending in "." or a space) fail the job. Limits
  * (ArchiveLimits) stop archive bombs.
  *
  * When a plugin unloads, its jobs are cancelled without callbacks. When
@@ -37,8 +39,11 @@
  * folder) with "/" between their parts. A path is refused with a native
  * error when it is empty, starts with "/" or "file://", contains "\", has
  * an empty part ("a//b", a trailing "/") or a part that is "." or "..", or
- * does not fit into the server's PLATFORM_MAX_PATH (4096 bytes, not
- * SourcePawn's 256) below the game directory. Paths are UTF-8. An array or
+ * does not fit into the server's PLATFORM_MAX_PATH (4096 bytes on Linux,
+ * 260 on Windows; not SourcePawn's 256) below the game directory. On
+ * Windows a part Windows refuses is refused too: a device name such as
+ * "nul" or "com1" (also with an extension), one ending in "." or a space,
+ * or one with any of :<>"|?* or a control character. Paths are UTF-8. An array or
  * buffer must hold the length or maxlength passed with it; one beyond the
  * plugin's memory is a native error.
  *
@@ -116,7 +121,8 @@ enum ArchiveSkip {
 	ArchiveSkip_LinkOutside,       /**< A symlink that is absolute or leads out of targetDir */
 	ArchiveSkip_LinkTargetMissing, /**< A hardlink to a file the job did not extract */
 	ArchiveSkip_SpecialFile,       /**< A device, FIFO or socket */
-	ArchiveSkip_SourceSymlink      /**< Create: a symlink among the sources */
+	ArchiveSkip_SourceSymlink,     /**< Create: a symlink among the sources */
+	ArchiveSkip_SymlinkUnsupported /**< A symlink on Windows, where extraction creates none */
 };
 
 enum ArchivePriority {
@@ -584,8 +590,8 @@ typedef ArchiveProgress = function void (int job, int bytesRead, int bytesWritte
  *   data       Any value, passed on to the callbacks.
  *   overwrite  true: replace outFile if it exists. false: the job ends with
  *              ArchiveError_OutputExists and outFile is not touched.
- *   createPath true: create outFile's missing directories (mode 0775 less
- *              the umask). false: a missing directory ends the job with
+ *   createPath true: create outFile's missing directories (Linux: mode
+ *              0775 less the umask). false: a missing directory ends the job with
  *              ArchiveError_OpenOutput.
  *   serial     true: run after the plugin's earlier serial jobs.
  *   priority   ArchivePriority_High starts before normal jobs.
@@ -706,7 +712,8 @@ methodmap Archive {
 	 * Queues the extraction of an archive into targetDir, which must not
 	 * exist; it appears only when everything was extracted. Files are
 	 * created 0664 (0775 when the archive marks them executable) and
-	 * directories 0775, less the umask, with the archive's times.
+	 * directories 0775, less the umask (Linux; Windows has no modes), with
+	 * the archive's times.
 	 *
 	 * @param targetDir  The directory to create.
 	 * @param prefixes   Only entries at or below one of these are extracted

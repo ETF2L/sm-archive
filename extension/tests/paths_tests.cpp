@@ -5,6 +5,7 @@
 #include "base64.h"
 #include "detect.h"
 #include "paths.h"
+#include "support.h"
 
 #include <cstring>
 
@@ -36,6 +37,21 @@ TEST(GamePathsStayBelowTheGameDirectory)
 	CHECK(!IsGameRelativePath(".."));
 	CHECK(!IsGameRelativePath("..\\cfg\\server.cfg"));
 	CHECK(!IsGameRelativePath("a\\b"));
+}
+
+TEST(SystemFileNamesFollowThePlatform)
+{
+	const char *const windowsRefuses[] = {"nul", "NUL.txt", "con", "Aux .log", "prn", "com1", "lpt9.dat",
+	                                      "COM\xc2\xb9", "conin$", "a:b", "C:", "x.", "x ", "a<b", "a>b", "a\"b",
+	                                      "a|b", "a?b", "a*b", "tab\tname"};
+	for (const char *name : windowsRefuses) {
+		CHECK(IsSystemFileName(name) != tests::kIsWindows);
+		CHECK(IsGameRelativePath(std::string("addons/") + name) != tests::kIsWindows);
+	}
+	for (const char *name : {"console", "com10", "nul_x", "lpt", ".hidden", "x.y.z", "caf\xc3\xa9"})
+		CHECK(IsSystemFileName(name));
+	CHECK(!IsSystemFileName(""));
+	CHECK(FromSystemPath("C:\\srv\\tf/addons") == (tests::kIsWindows ? "C:/srv/tf/addons" : "C:\\srv\\tf/addons"));
 }
 
 TEST(Utf8IsCheckedStrictly)

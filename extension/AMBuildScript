@@ -1,10 +1,11 @@
 # vim: set sts=2 ts=8 sw=2 tw=99 et ft=python:
 # Copyright 2026 ETF2L Contributors, Dave
 #
-# Builds smarchive.ext.so, the shims smbz2.ext.so and smbrotli.ext.so, and the
-# unit tests as a program, for every target architecture (Linux). The
-# extensions use no engine or Metamod API, so each is one binary for every
-# game. Compiler settings follow SourceMod's own AMBuildScript.
+# Builds smarchive.ext, the shims smbz2.ext and smbrotli.ext, and the unit
+# tests as a program, for every target architecture, on Linux (GCC or Clang,
+# .so) and Windows (MSVC, .dll). The extensions use no engine or Metamod API,
+# so each is one binary for every game. Compiler settings follow SourceMod's
+# own AMBuildScript.
 import os
 
 def Normalize(path):
@@ -12,6 +13,16 @@ def Normalize(path):
 
 # The vcpkg libraries in link order: a library before those it uses.
 LIBRARIES = ['archive', 'lzma', 'zstd', 'lz4', 'bz2', 'z', 'brotlienc', 'brotlidec', 'brotlicommon']
+
+# Where vcpkg names a library differently on Windows: zlib-ng's static
+# zlib-compatible library.
+WINDOWS_LIBRARY_NAMES = {'z': 'zlibstatic'}
+
+# What libarchive needs of Windows itself.
+WINDOWS_SYSTEM_LIBRARIES = ['bcrypt.lib']
+
+# The file system calls of each platform (src/core/fs_*.cpp).
+FS_SOURCES = {'linux': 'fs_posix.cpp', 'windows': 'fs_windows.cpp'}
 
 class ExtensionConfig(object):
   def __init__(self):
@@ -26,8 +37,13 @@ class ExtensionConfig(object):
     self.all_targets = []
     for arch in builder.options.targets.split(','):
       cxx = builder.DetectCxx(target_arch = arch)
-      self.configure_cxx(cxx)
       self.all_targets.append(cxx)
+    platforms = set(cxx.target.platform for cxx in self.all_targets)
+    if len(platforms) != 1 or not platforms <= set(FS_SOURCES):
+      raise Exception('the targets must share one platform of: ' + ', '.join(sorted(FS_SOURCES)))
+    self.platform = platforms.pop()
+    for cxx in self.all_targets:
+      self.configure_cxx(cxx)
 
   def libs_dir(self, arch):
     return os.path.join(self.libs_root, 'x64' if arch == 'x86_64' else 'x86')
@@ -35,6 +51,15 @@ class ExtensionConfig(object):
   def configure_cxx(self, cxx):
     if builder.options.opt == '1':
       cxx.defines += ['NDEBUG']
+    cxx.includes += [os.path.join(builder.sourcePath, 'src'),
+                     os.path.join(builder.sourcePath, 'src', 'core')]
+    if cxx.like('msvc'):
+      self.configure_msvc(cxx)
+    else:
+      self.configure_gcc(cxx)
+
+  def configure_gcc(self, cxx):
+    if builder.options.opt == '1':
       cxx.cflags += ['-O3']
     if builder.options.debug == '1':
       cxx.defines += ['DEBUG', '_DEBUG']
@@ -46,15 +71,32 @@ class ExtensionConfig(object):
                      '-fvisibility-inlines-hidden', '-Wno-unused-parameter',
                      '-Wno-implicit-exception-spec-mismatch']
     cxx.linkflags += ['-lm', '-static-libstdc++', '-lpthread']
-    cxx.includes += [os.path.join(builder.sourcePath, 'src'),
-                     os.path.join(builder.sourcePath, 'src', 'core')]
 
-  # The core without SourceMod: shared by the extension and its tests.
+  # The static CRT (/MT) as SourceMod's own binaries and the vcpkg
+  # triplets use; Windows 10 declarations for the file system calls. A
+  # debug build only adds symbols: _DEBUG would ask for the debug CRT, which
+  # the release libraries of vcpkg do not match.
+  def configure_msvc(self, cxx):
+    if builder.options.opt == '1':
+      cxx.cflags += ['/Ox', '/Zo']
+      cxx.linkflags += ['/OPT:ICF', '/OPT:REF']
+    if builder.options.debug == '1':
+      cxx.cflags += ['/Od', '/Zi']
+    cxx.defines += ['WIN32', '_WINDOWS', '_CRT_SECURE_NO_WARNINGS', '_CRT_NONSTDC_NO_DEPRECATE',
+                    '_ITERATOR_DEBUG_LEVEL=0', 'NOMINMAX', 'WIN32_LEAN_AND_MEAN', '_WIN32_WINNT=0x0A00',
+                    'LIBARCHIVE_STATIC', 'LZMA_API_STATIC']
+    cxx.cflags += ['/MT', '/W3', '/WX', '/utf-8', '/Oy-']
+    cxx.cxxflags += ['/EHsc', '/TP', '/std:c++17']
+
+  # The core without SourceMod: shared by the extension and its tests; of
+  # the file system calls those of the platform.
   def core_sources(self):
+    others = set(FS_SOURCES.values()) - {FS_SOURCES[self.platform]}
     sources = []
     for directory in [os.path.join('src', 'core'), os.path.join('src', 'core', 'codecs')]:
       full = os.path.join(builder.sourcePath, directory)
-      sources += [os.path.join(full, name) for name in sorted(os.listdir(full)) if name.endswith('.cpp')]
+      sources += [os.path.join(full, name) for name in sorted(os.listdir(full))
+                  if name.endswith('.cpp') and name not in others]
     return sources
 
   # The libraries' headers and archives for the binary's architecture.
@@ -62,7 +104,12 @@ class ExtensionConfig(object):
     compiler = binary.compiler
     libs = self.libs_dir(compiler.target.arch)
     compiler.includes += [os.path.join(libs, 'include')]
-    compiler.postlink += [os.path.join(libs, 'lib', 'lib{}.a'.format(name)) for name in LIBRARIES]
+    if compiler.like('msvc'):
+      names = [WINDOWS_LIBRARY_NAMES.get(name, name) for name in LIBRARIES]
+      compiler.postlink += [os.path.join(libs, 'lib', '{}.lib'.format(name)) for name in names]
+      compiler.postlink += WINDOWS_SYSTEM_LIBRARIES
+    else:
+      compiler.postlink += [os.path.join(libs, 'lib', 'lib{}.a'.format(name)) for name in LIBRARIES]
 
   def configure_extension(self, binary):
     compiler = binary.compiler
@@ -74,7 +121,10 @@ class ExtensionConfig(object):
       os.path.join(self.sm_root, 'public', 'amtl'),
     ]
     binary.sources += [os.path.join(self.sm_root, 'public', 'smsdk_ext.cpp')]
-    # Only SourceMod's entry point leaves the library.
+    # Only SourceMod's entry point leaves the library: on Windows what
+    # smsdk_ext.cpp exports, nothing else.
+    if compiler.like('msvc'):
+      return
     compiler.linkflags += [
       '-Wl,--exclude-libs,ALL',
       '-Wl,--version-script=' + os.path.join(builder.sourcePath, 'exports.map'),

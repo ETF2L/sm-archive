@@ -42,8 +42,10 @@ does not depend on libarchive's flags and is tested in one place. libarchive's 7
 file in the system's temp directory while it writes.
 
 Encrypted entries and archives (zip's ZipCrypto and AES, 7z's and RAR's encryption) are never decrypted; they fail
-with `ArchiveError_Encrypted`. zip names without zip's UTF-8 flag are taken as they are: plain ASCII works, CP437
-names with other characters fail with `ArchiveError_EntryName`.
+with `ArchiveError_Encrypted`. zip names without zip's UTF-8 flag are taken as they are on Linux: plain ASCII works,
+CP437 names with other characters fail with `ArchiveError_EntryName`. On Windows libarchive reads them in the system's
+OEM code page instead (as Windows itself does; CP437 on an English system, so `caf\x82.txt` is `café.txt`), and writes
+zip names as UTF-8 with the flag set.
 
 ## Auto
 

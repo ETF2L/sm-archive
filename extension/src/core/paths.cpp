@@ -1,15 +1,17 @@
 /* Copyright 2026 ETF2L Contributors, Dave */
 #include "paths.h"
 
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <ftw.h>
-#include <stdio.h>
-#include <sys/file.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -19,8 +21,6 @@ namespace {
 
 /* SourceMod's BuildPath() takes a path with this prefix as absolute. */
 constexpr std::string_view kAbsolutePathPrefix = "file://";
-
-constexpr mode_t kDirectoryMode = 0775;
 
 bool IsDotPart(std::string_view part)
 {
@@ -42,42 +42,83 @@ std::vector<std::string_view> SplitParts(std::string_view path, bool isBackslash
 	return parts;
 }
 
-/* Whether path still names the file or directory open at descriptor: a
- * job may have deleted it and created its own there since it was opened. */
-bool IsStillAt(int descriptor, const std::string &path)
+#ifdef _WIN32
+/* Whether name, up to its first "." and without the spaces before it, is
+ * one of the devices Windows finds in every directory. */
+bool IsReservedDeviceName(std::string_view name)
 {
-	struct stat opened, named;
-	return fstat(descriptor, &opened) == 0 && lstat(path.c_str(), &named) == 0 && opened.st_dev == named.st_dev &&
-	       opened.st_ino == named.st_ino;
+	std::string_view base = name.substr(0, name.find('.'));
+	while (!base.empty() && base.back() == ' ')
+		base.remove_suffix(1);
+	std::string lower(base);
+	std::transform(lower.begin(), lower.end(), lower.begin(),
+	               [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; });
+	static const char *const kDevices[] = {"con", "prn", "aux", "nul", "conin$", "conout$"};
+	for (const char *device : kDevices)
+		if (lower == device)
+			return true;
+	if (lower.size() < 4 || (lower.compare(0, 3, "com") != 0 && lower.compare(0, 3, "lpt") != 0))
+		return false;
+	/* com0 to com9 and lpt0 to lpt9, and with the superscripts 1, 2 and 3
+	 * (UTF-8 "\xc2\xb9", "\xc2\xb2", "\xc2\xb3"). */
+	std::string_view number = std::string_view(lower).substr(3);
+	bool isDigit = number.size() == 1 && number[0] >= '0' && number[0] <= '9';
+	bool isSuperscript = number == "\xc2\xb9" || number == "\xc2\xb2" || number == "\xc2\xb3";
+	return isDigit || isSuperscript;
 }
-
-/* Opens what is at path and locks it, as a job deleting it holds it; -1
- * when it cannot be opened, a running job holds it or path names something
- * else by the time it is locked. */
-int LockAbandoned(const std::string &path)
-{
-	int descriptor = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-	if (descriptor < 0)
-		return -1;
-	if (flock(descriptor, LOCK_EX | LOCK_NB) == 0 && IsStillAt(descriptor, path))
-		return descriptor;
-	close(descriptor);
-	return -1;
-}
-
-int RemoveOne(const char *path, const struct stat *, int type, struct FTW *)
-{
-	if (type == FTW_DP)
-		rmdir(path);
-	else
-		unlink(path);
-	return 0;
-}
+#endif
 
 } // namespace
 
+#ifdef _WIN32
+const char *const kSystemFileNameRule =
+	"Windows refuses device names such as \"nul\", names ending in \".\" or a space and the characters "
+	":<>\"|?* and control characters";
+const char *const kGamePathRule =
+	"not start with \"/\" or \"file://\", have no \"\\\" and no empty, \".\" or \"..\" parts, and no part "
+	"Windows refuses: a device name such as \"nul\", one ending in \".\" or a space, or one with any of "
+	":<>\"|?* or control characters";
+#else
+const char *const kSystemFileNameRule = "";
 const char *const kGamePathRule =
 	"not start with \"/\" or \"file://\", have no \"\\\" and no empty, \".\" or \"..\" parts";
+#endif
+
+bool IsSystemFileName(std::string_view name)
+{
+#ifdef _WIN32
+	if (name.empty() || name.back() == '.' || name.back() == ' ')
+		return false;
+	for (char c : name)
+		if (static_cast<unsigned char>(c) < 0x20 || std::strchr(":<>\"|?*", c))
+			return false;
+	return !IsReservedDeviceName(name);
+#else
+	return !name.empty();
+#endif
+}
+
+std::string FromSystemPath(std::string_view path)
+{
+#ifdef _WIN32
+	/* The system code page to UTF-16 to UTF-8; empty when that fails. */
+	if (path.empty())
+		return std::string();
+	int size = static_cast<int>(path.size());
+	int wideLength = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, path.data(), size, nullptr, 0);
+	if (wideLength <= 0)
+		return std::string();
+	std::wstring wide(static_cast<size_t>(wideLength), L'\0');
+	MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, path.data(), size, &wide[0], wideLength);
+	int length = WideCharToMultiByte(CP_UTF8, 0, wide.data(), wideLength, nullptr, 0, nullptr, nullptr);
+	std::string converted(static_cast<size_t>(length), '\0');
+	WideCharToMultiByte(CP_UTF8, 0, wide.data(), wideLength, &converted[0], length, nullptr, nullptr);
+	std::replace(converted.begin(), converted.end(), '\\', '/');
+	return converted;
+#else
+	return std::string(path);
+#endif
+}
 
 bool IsGameRelativePath(std::string_view path)
 {
@@ -88,7 +129,7 @@ bool IsGameRelativePath(std::string_view path)
 	if (path.find('\\') != std::string_view::npos)
 		return false;
 	for (std::string_view part : SplitParts(path, false))
-		if (part.empty() || IsDotPart(part))
+		if (part.empty() || IsDotPart(part) || !IsSystemFileName(part))
 			return false;
 	return true;
 }
@@ -188,155 +229,5 @@ std::string ParentOf(const std::string &path)
 	size_t separator = path.rfind('/');
 	return separator == std::string::npos ? std::string() : path.substr(0, separator);
 }
-
-namespace fs {
-
-bool Exists(const std::string &path)
-{
-	struct stat info;
-	return lstat(path.c_str(), &info) == 0;
-}
-
-bool IsDirectory(const std::string &path)
-{
-	struct stat info;
-	return stat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
-}
-
-bool CreateDirectories(const std::string &path)
-{
-	if (path.empty() || IsDirectory(path))
-		return true;
-	if (!CreateDirectories(ParentOf(path)))
-		return false;
-	return mkdir(path.c_str(), kDirectoryMode) == 0 || (errno == EEXIST && IsDirectory(path));
-}
-
-bool CreateParentDirectories(const std::string &filePath)
-{
-	return CreateDirectories(ParentOf(filePath));
-}
-
-void RemoveTree(const std::string &path)
-{
-	struct stat info;
-	if (lstat(path.c_str(), &info) != 0)
-		return;
-	if (!S_ISDIR(info.st_mode)) {
-		unlink(path.c_str());
-		return;
-	}
-	constexpr int kOpenDirectories = 16;
-	nftw(path.c_str(), RemoveOne, kOpenDirectories, FTW_DEPTH | FTW_PHYS | FTW_MOUNT);
-}
-
-TempLock::~TempLock()
-{
-	if (m_descriptor >= 0)
-		close(m_descriptor);
-}
-
-TempLock::Result TempLock::Take(int descriptor, const std::string &path)
-{
-	if (m_descriptor >= 0)
-		close(m_descriptor);
-	m_descriptor = -1;
-	if (flock(descriptor, LOCK_EX | LOCK_NB) != 0)
-		return Result::Held;
-	if (IsStillAt(descriptor, path))
-		m_descriptor = fcntl(descriptor, F_DUPFD_CLOEXEC, 0);
-	if (m_descriptor >= 0)
-		return Result::Taken;
-	flock(descriptor, LOCK_UN);
-	return Result::Gone;
-}
-
-bool RemoveIfAbandoned(const std::string &path)
-{
-	struct stat info;
-	if (lstat(path.c_str(), &info) != 0)
-		return true;
-	if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode)) {
-		RemoveTree(path);
-		return !Exists(path);
-	}
-	/* Held while deleting, so no job takes it meanwhile. */
-	int descriptor = LockAbandoned(path);
-	if (descriptor < 0)
-		return false;
-	RemoveTree(path);
-	close(descriptor);
-	return !Exists(path);
-}
-
-bool RemoveAbandonedFile(const std::string &path)
-{
-	struct stat info;
-	if (lstat(path.c_str(), &info) != 0)
-		return true;
-	if (S_ISLNK(info.st_mode))
-		return unlink(path.c_str()) == 0 || errno == ENOENT;
-	if (!S_ISREG(info.st_mode))
-		return false;
-	/* Held while deleting, so no job takes it meanwhile. */
-	int descriptor = LockAbandoned(path);
-	if (descriptor < 0)
-		return false;
-	struct stat opened;
-	bool isRemoved = fstat(descriptor, &opened) == 0 && S_ISREG(opened.st_mode) &&
-	                 (unlink(path.c_str()) == 0 || errno == ENOENT);
-	close(descriptor);
-	return isRemoved;
-}
-
-void RemoveAbandonedTemps(const std::string &outputPath)
-{
-	size_t separator = outputPath.rfind('/');
-	std::string directoryPath = separator == std::string::npos ? "." : outputPath.substr(0, separator);
-	std::string outputName = separator == std::string::npos ? outputPath : outputPath.substr(separator + 1);
-	DIR *directory = opendir(directoryPath.empty() ? "/" : directoryPath.c_str());
-	if (!directory)
-		return;
-	std::vector<std::string> temps;
-	while (struct dirent *entry = readdir(directory))
-		if (IsUniqueTempNameOf(entry->d_name, outputName))
-			temps.push_back(directoryPath + "/" + entry->d_name);
-	closedir(directory);
-	for (const std::string &temp : temps)
-		RemoveIfAbandoned(temp);
-}
-
-RenameResult RenameReplacing(const std::string &from, const std::string &to)
-{
-	return rename(from.c_str(), to.c_str()) == 0 ? RenameResult::Renamed : RenameResult::Failed;
-}
-
-RenameResult RenameIfAbsent(const std::string &from, const std::string &to)
-{
-	if (renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0)
-		return RenameResult::Renamed;
-	if (errno == EEXIST)
-		return RenameResult::TargetExists;
-	if (errno != EINVAL && errno != ENOSYS)
-		return RenameResult::Failed;
-
-	/* A file system without RENAME_NOREPLACE: link() refuses an existing
-	 * target for files; for a directory, rename() refuses a non-empty one
-	 * and the check before it covers the rest. */
-	struct stat info;
-	if (lstat(from.c_str(), &info) != 0)
-		return RenameResult::Failed;
-	if (!S_ISDIR(info.st_mode)) {
-		if (link(from.c_str(), to.c_str()) != 0)
-			return errno == EEXIST ? RenameResult::TargetExists : RenameResult::Failed;
-		unlink(from.c_str());
-		return RenameResult::Renamed;
-	}
-	if (Exists(to))
-		return RenameResult::TargetExists;
-	return rename(from.c_str(), to.c_str()) == 0 ? RenameResult::Renamed : RenameResult::Failed;
-}
-
-} // namespace fs
 
 } // namespace smarchive

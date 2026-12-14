@@ -2,8 +2,9 @@
 
 ## Building
 
-`.github/workflows/ci.yml` builds SMArchive on an Ubuntu 22.04 runner, and its `build` job is the reference for a
-local build:
+`.github/workflows/ci.yml` builds SMArchive on an Ubuntu 22.04 and a Windows Server 2022 runner. Its `fixtures` job
+makes the test fixtures once with the real tools (see [Tests](#tests)) for both builds, and its `build` job is the
+reference for a local Linux build:
 
 1. vcpkg at the commit `vcpkg/vcpkg.json` names as its `builtin-baseline` builds the libraries for both architectures
    with the triplets `x86-linux-smarchive` and `x64-linux-smarchive` into `libs/x86` and `libs/x64`, with vcpkg's
@@ -18,13 +19,27 @@ local build:
    against the packed extension and companion plugin, with both `smrunner` and `smrunner64`. A failing test fails the
    job, so no release is published.
 
-It pins the SourceMod commit it builds against (`SOURCEMOD_COMMIT`, the one of the shared toolchain
-image when it was set) and the SourceMod build whose spcomp compiles the plugin (`SOURCEMOD_DROP`); move both only on
-purpose, like the vcpkg baseline. It takes the vcpkg commit from `vcpkg/vcpkg.json`. A separate job, `lint`, checks
-the SourcePawn files in `scripting/` and `tests/` with pawncritic and `pawntidy --check` through sourcepawn-tools'
-SourcePawn Lint action (`davenonymous/sourcepawn-tools@v0`), pawncritic at its default severity 3, and fails on any
-violation or file pawntidy would change; run `pawncritic scripting tests` and `pawntidy --check scripting tests`
-before pushing.
+Its `build-windows` job does the same on Windows, the reference for a local Windows build:
+
+1. vcpkg builds the libraries with the triplets `x86-windows-smarchive` and `x64-windows-smarchive` (static
+   libraries against the static CRT, `/MT`, as SourceMod's own binaries use) into `libs/x86` and `libs/x64`.
+2. AMBuild builds the same with MSVC, which it finds itself (Visual Studio 2022 with the C++ workload, or its Build
+   Tools); the tests run on the fixtures, and the binaries are checked to export only `GetSMExtAPI` and need no DLL
+   but `KERNEL32.dll` and `bcrypt.dll`. `interop-windows` then lets the real tools on Linux unpack what the Windows
+   tests packed.
+3. The Windows spcomp compiles the companion plugin, and it packs the two archives as zips.
+
+The SourcePawn tests run only in the Linux job: smrunner runs on Linux. The core reaches the file system only through
+`extension/src/core/fs.h`, which `fs_posix.cpp` and `fs_windows.cpp` implement; the build compiles the one of its
+platform.
+
+It pins the SourceMod commit it builds against (`SOURCEMOD_COMMIT`, the one of the shared toolchain image when it was
+set) and the SourceMod build whose spcomp compiles the plugin (`SOURCEMOD_DROP`, and `SOURCEMOD_DROP_WINDOWS` for
+Windows); move them only on purpose, like the vcpkg baseline. It takes the vcpkg commit from `vcpkg/vcpkg.json`. A
+separate job, `lint`, checks the SourcePawn files in `scripting/` and `tests/` with pawncritic and `pawntidy --check`
+through sourcepawn-tools' SourcePawn Lint action (`davenonymous/sourcepawn-tools@v0`), pawncritic at its default
+severity 3, and fails on any violation or file pawntidy would change; run `pawncritic scripting tests` and
+`pawntidy --check scripting tests` before pushing.
 
 ## Tests
 
@@ -32,7 +47,9 @@ The unit tests (`extension/tests/`) run the core without SourceMod: paths, detec
 joined streams, broken and trailing data, the output rules, limits, cancellation and progress, every container created,
 listed and extracted, hostile tars written with libarchive, the temp names taken from the running job's id, the pool's
 scheduling and the job desk (ids, owners and their lanes, cancellation, unloading, progress pacing, the status lines)
-with a fake `Pool::Runner`. Given a fixtures directory (`smarchive-tests-<arch> <dir>`) they also run on:
+with a fake `Pool::Runner`. Tests of what only one platform does (symlinks and modes on Linux; names Windows refuses,
+junctions, paths beyond `MAX_PATH`, UTF-16 names and the locks on Windows) run on that platform. Given a fixtures
+directory (`smarchive-tests-<arch> <dir>`) they also run on:
 
 - `extension/tests/fixtures/hostile.py`: hostile zips and tars, each named after the error extracting (and, where it
   differs, listing) must end with;
@@ -71,5 +88,5 @@ build and run all tests.
 
 Set `SMARCHIVE_VERSION_STRING` in `extension/src/version.h` and the companion plugin's version, commit, and push a tag
 `v<version>` to `etf2l/sm-archive`; the workflow checks the tag against `version.h` and publishes
-`sm-archive-v<version>-linux.tar.gz` and `sm-archive-shims-v<version>-linux.tar.gz` (builds without a tag name their
-archives after the commit instead).
+`sm-archive-v<version>-linux.tar.gz`, `sm-archive-shims-v<version>-linux.tar.gz`, `sm-archive-v<version>-windows.zip`
+and `sm-archive-shims-v<version>-windows.zip` (builds without a tag name their archives after the commit instead).

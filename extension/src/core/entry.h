@@ -31,6 +31,8 @@ enum class SkipReason : int {
 	SpecialFile,
 	/* Creating: a symlink among the sources. */
 	SourceSymlink,
+	/* A symlink, where extraction creates none (Windows). */
+	SymlinkUnsupported,
 };
 
 struct EntryRecord {

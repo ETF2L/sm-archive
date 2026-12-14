@@ -20,25 +20,28 @@ keeping SourceTV demos and logs in less space, and preparing `.bz2` copies for t
   interrupted job left behind goes with the next job for the same output.
 - Safe against hostile archives: absolute paths, `..`, names that are not UTF-8, duplicate paths and encrypted entries
   fail the job; symlinks are created only when they stay inside the target, also in the finished tree, hardlinks
-  only to extracted files, and devices, FIFOs and sockets never; limits on the unpacked size, the number of entries,
-  the ratio and the memory stop archive bombs.
+  only to extracted files, and devices, FIFOs and sockets never; on Windows names Windows refuses (`nul`, `a:b`) fail
+  the job and symlinks are never created; limits on the unpacked size, the number of entries, the ratio and the memory
+  stop archive bombs.
 - One error enum for every format, plus the failing library's own code and a message for logs.
-- Linux, 32-bit and 64-bit servers, every game SourceMod supports. libarchive, zlib-ng, bzip2, brotli, liblzma, zstd
-  and lz4 are built in; nothing else needs to be installed.
+- Linux and Windows, 32-bit and 64-bit servers, every game SourceMod supports. libarchive, zlib-ng, bzip2, brotli,
+  liblzma, zstd and lz4 are built in; nothing else needs to be installed.
 
 ## Requirements
 
-- SourceMod 1.12 or newer, on Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and newer distributions).
+- SourceMod 1.12 or newer, on Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and newer distributions) or on
+  Windows.
 
 ## Installation
 
-1. Download `sm-archive-v<version>-linux.tar.gz` from the [releases](https://github.com/etf2l/sm-archive/releases).
+1. Download `sm-archive-v<version>-linux.tar.gz` or `sm-archive-v<version>-windows.zip` from the
+   [releases](https://github.com/etf2l/sm-archive/releases).
 2. Extract it into the game directory, the directory that contains `addons/` (for Team Fortress 2 that is `tf/`):
 
    | File | Purpose |
    |---|---|
-   | `addons/sourcemod/extensions/smarchive.ext.so` | The extension for 32-bit servers. |
-   | `addons/sourcemod/extensions/x64/smarchive.ext.so` | The extension for 64-bit servers. |
+   | `addons/sourcemod/extensions/smarchive.ext.so` (Windows: `.ext.dll`) | The extension for 32-bit servers. |
+   | `addons/sourcemod/extensions/x64/smarchive.ext.so` (Windows: `.ext.dll`) | The extension for 64-bit servers. |
    | `addons/sourcemod/plugins/smarchive.smx` | The companion plugin: the cvars and admin commands. |
    | `addons/sourcemod/scripting/include/smarchive.inc` | The include file for compiling plugins. |
    | `addons/sourcemod/scripting/smarchive.sp` | The companion plugin's source. |
@@ -50,9 +53,9 @@ To check that it runs, enter `sm exts list` in the server console; it lists
 ### Replacing SMbz2 and SMbrotli
 
 `sm-archive-shims-v<version>-linux.tar.gz` holds `smbz2.ext.so` and `smbrotli.ext.so` (32-bit and 64-bit) and the old
-includes. Installed over the old files, they keep plugins built for SMbz2 or SMbrotli working unchanged, with two
-differences: a plugin's jobs are cancelled when it unloads, and SMArchive's limits apply. They need SMArchive
-installed. See [migration](docs/migration.md).
+includes; `sm-archive-shims-v<version>-windows.zip` the same as `.ext.dll`. Installed over the old files, they keep
+plugins built for SMbz2 or SMbrotli working unchanged, with two differences: a plugin's jobs are cancelled when it
+unloads, and SMArchive's limits apply. They need SMArchive installed. See [migration](docs/migration.md).
 
 ## Settings
 

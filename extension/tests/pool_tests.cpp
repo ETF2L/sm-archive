@@ -65,7 +65,7 @@ private:
 /* A job the fake runner knows by its id: the archive path's length. */
 Job FakeJob(JobId id)
 {
-	return Job{ListJob{std::string(id, 'x'), ArchiveChoice{}}, kDefaultLimits};
+	return Job{ListJob{std::string(static_cast<size_t>(id), 'x'), ArchiveChoice{}}, kDefaultLimits};
 }
 
 /* Jobs started together on different threads record their starts in any

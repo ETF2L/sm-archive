@@ -79,7 +79,9 @@ bool ReadGamePath(IPluginContext *context, cell_t address, const char *argumentN
 		                     argumentName, static_cast<int>(sizeof(buffer) - 1), text);
 		return false;
 	}
-	path = GamePath{text, buffer};
+	/* BuildPath() joins the game directory, in the system's code page,
+	 * with the plugin's UTF-8 path; the core takes UTF-8 throughout. */
+	path = GamePath{text, smarchive::JoinPath(smarchive::FromSystemPath(smutils->GetGamePath()), text)};
 	return true;
 }
 

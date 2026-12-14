@@ -1,18 +1,23 @@
 # Copyright 2026 ETF2L Contributors, Dave
 #
-# Builds SMArchive for Linux (x86 and x86_64) on every push, pull request and
-# manual run: the libraries with vcpkg at the commit vcpkg/vcpkg.json pins
-# (cached), the extension and the shims against a pinned SourceMod commit,
-# the unit tests on the hostile, RAR and interop fixtures for both
-# architectures, the interop check with the real tools, and the companion
-# plugin with the spcomp of a pinned SourceMod build. It packs two archives
-# laid out like a game folder, SMArchive and the shims, and runs the
-# SourcePawn tests (tests/) against the packed extension and companion plugin
-# under smrunner (sm-runner's setup and test actions), with both runners. For
-# a pushed v* tag it also publishes the archives as a GitHub release, after
-# checking that the tag matches the version in extension/src/version.h. A
-# separate job checks the SourcePawn files in scripting/ and tests/ with
-# pawncritic and pawntidy --check (sourcepawn-tools' SourcePawn Lint action).
+# Builds SMArchive for Linux and Windows (x86 and x86_64 each) on every push,
+# pull request and manual run. A first job makes the test fixtures with the
+# real tools: the hostile archives, the RAR files and what gzip, bzip2, xz,
+# zstd, lz4, brotli, tar, zip and 7z packed. Each build job then builds the
+# libraries with vcpkg at the commit vcpkg/vcpkg.json pins (cached), the
+# extension and the shims against a pinned SourceMod commit, runs the unit
+# tests on the fixtures for both architectures, checks what the binaries
+# export and need, compiles the companion plugin with the spcomp of a pinned
+# SourceMod build and packs two archives laid out like a game folder,
+# SMArchive and the shims. The Linux job lets the real tools unpack what it
+# packed and runs the SourcePawn tests (tests/) against the packed extension
+# and companion plugin under smrunner (sm-runner's setup and test actions),
+# which runs on Linux only; a last job lets the tools unpack what the Windows
+# build packed. For a pushed v* tag the archives of both are published as a
+# GitHub release, after checking that the tag matches the version in
+# extension/src/version.h. A separate job checks the SourcePawn files in
+# scripting/ and tests/ with pawncritic and pawntidy --check (sourcepawn-tools'
+# SourcePawn Lint action).
 
 name: CI
 
@@ -27,6 +32,7 @@ env:
   SOURCEMOD_COMMIT: 3808e21eb842d8598cc8351a341dcbe661d21b58
   # The SourceMod build whose spcomp compiles the plugin.
   SOURCEMOD_DROP: https://sm.alliedmods.net/smdrop/1.12/sourcemod-1.12.0-git7260-linux.tar.gz
+  SOURCEMOD_DROP_WINDOWS: https://sm.alliedmods.net/smdrop/1.12/sourcemod-1.12.0-git7260-windows.zip
   # SMArchive's binaries may require at most this glibc version.
   MAX_GLIBC: '2.35'
 
@@ -47,8 +53,39 @@ jobs:
             tests
           tidy: true
 
+  fixtures:
+    name: Test fixtures
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Install the tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -yq --no-install-recommends gzip bzip2 xz-utils zstd lz4 brotli p7zip-full zip unzip
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # As a tar: an artifact keeps neither empty directories (the tools'
+      # tree has one) nor modes.
+      - name: Make the fixtures
+        run: |
+          fixtures="$RUNNER_TEMP/fixtures"
+          python3 -I extension/tests/fixtures/hostile.py "$fixtures"
+          python3 -I extension/tests/fixtures/interop.py prepare "$fixtures"
+          cp -r extension/tests/fixtures/rar "$fixtures/rar"
+          tar -cf "$RUNNER_TEMP/fixtures.tar" -C "$RUNNER_TEMP" fixtures
+
+      - name: Upload the fixtures
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixtures
+          path: ${{ runner.temp }}/fixtures.tar
+          if-no-files-found: error
+
   build:
     name: Build (linux)
+    needs: fixtures
     runs-on: ubuntu-22.04
     defaults:
       run:
@@ -122,12 +159,19 @@ jobs:
             --libs-path=../../libs
           ambuild
 
+      - name: Download the fixtures
+        uses: actions/download-artifact@v4
+        with:
+          name: fixtures
+          path: ${{ runner.temp }}
+
+      # From the temp directory: GNU tar takes "D:\..." for a remote host.
+      - name: Unpack the fixtures
+        run: cd "$RUNNER_TEMP" && tar -xf fixtures.tar
+
       - name: Run the unit and interop tests
         run: |
           fixtures="$RUNNER_TEMP/fixtures"
-          python3 -I smarchive/extension/tests/fixtures/hostile.py "$fixtures"
-          python3 -I smarchive/extension/tests/fixtures/interop.py prepare "$fixtures"
-          cp -r smarchive/extension/tests/fixtures/rar "$fixtures/rar"
           for arch in x86 x86_64; do
             echo "Unit tests for $arch:"
             "smarchive/build/tests/smarchive-tests-$arch/linux-$arch/smarchive-tests-$arch" "$fixtures"
@@ -136,7 +180,12 @@ jobs:
 
       - name: Check the binaries' exports and glibc version
         run: |
-          for binary in $(find smarchive/build -name '*.ext.so'); do
+          binaries=$(find smarchive/build -name '*.ext.so')
+          if [ "$(echo "$binaries" | wc -w)" != 6 ]; then
+            echo "::error::expected 6 binaries, found: $binaries"
+            exit 1
+          fi
+          for binary in $binaries; do
             exported=$(nm -D --defined-only "$binary" | awk '{print $3}' | grep -v '^$' | sort | tr '\n' ' ')
             if [ "$exported" != "GetSMExtAPI " ]; then
               echo "::error::$binary exports $exported"
@@ -228,10 +277,231 @@ jobs:
           path: sm-archive-*-linux.tar.gz
           if-no-files-found: error
 
+  build-windows:
+    name: Build (windows)
+    needs: fixtures
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: smarchive
+
+      - name: Checkout SourceMod
+        uses: actions/checkout@v4
+        with:
+          repository: alliedmodders/sourcemod
+          ref: ${{ env.SOURCEMOD_COMMIT }}
+          path: sourcemod
+          submodules: recursive
+
+      - name: Find the pinned vcpkg commit
+        id: vcpkg
+        run: |
+          commit=$(python3 -c 'import json; print(json.load(open("smarchive/vcpkg/vcpkg.json"))["builtin-baseline"])')
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout vcpkg
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ steps.vcpkg.outputs.commit }}
+          path: vcpkg
+
+      # vcpkg's package hashes include the compiler, which runner image
+      # updates change: the key names the image, and a new image starts from
+      # the last cache.
+      - name: Find the runner image
+        id: image
+        run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the vcpkg packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-archives
+          key: vcpkg-windows-${{ steps.image.outputs.version }}-${{ hashFiles('smarchive/vcpkg/**') }}
+          restore-keys: vcpkg-windows-
+
+      # The runner's own vcpkg (VCPKG_INSTALLATION_ROOT) is not used: the
+      # libraries come from the pinned commit, as on Linux.
+      - name: Build the libraries
+        run: |
+          mkdir -p "$RUNNER_TEMP/vcpkg-archives"
+          export VCPKG_BINARY_SOURCES="clear;files,$RUNNER_TEMP\vcpkg-archives,readwrite"
+          ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
+          mkdir -p libs
+          for arch in x86 x64; do
+            ./vcpkg/vcpkg.exe install --x-manifest-root=smarchive/vcpkg --triplet "$arch-windows-smarchive" \
+              --host-triplet x64-windows --x-install-root="libs-$arch" --clean-after-build
+            mv "libs-$arch/$arch-windows-smarchive" "libs/$arch"
+          done
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install AMBuild
+        run: pip install git+https://github.com/alliedmodders/ambuild
+
+      # AMBuild finds MSVC itself, for x86 and x86_64.
+      - name: Build
+        run: |
+          mkdir -p smarchive/build
+          cd smarchive/build
+          python ../extension/configure.py --enable-optimize --targets=x86,x86_64 --sm-path=../../sourcemod \
+            --libs-path=../../libs
+          ambuild
+
+      - name: Download the fixtures
+        uses: actions/download-artifact@v4
+        with:
+          name: fixtures
+          path: ${{ runner.temp }}
+
+      # From the temp directory: GNU tar takes "D:\..." for a remote host.
+      - name: Unpack the fixtures
+        run: cd "$RUNNER_TEMP" && tar -xf fixtures.tar
+
+      - name: Run the unit tests
+        run: |
+          fixtures="$RUNNER_TEMP/fixtures"
+          for arch in x86 x86_64; do
+            echo "Unit tests for $arch:"
+            "smarchive/build/tests/smarchive-tests-$arch/windows-$arch/smarchive-tests-$arch.exe" "$fixtures"
+          done
+
+      - name: Upload what the tests packed for the tools
+        uses: actions/upload-artifact@v4
+        with:
+          name: interop-windows
+          path: ${{ runner.temp }}/fixtures/ours
+          if-no-files-found: error
+
+      # Only SourceMod's entry point is exported, and only system DLLs are
+      # needed: the CRT is linked in (/MT).
+      - name: Check the binaries' exports and imports
+        run: |
+          vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath)
+          dumpbin=$(ls "$vs"/VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe | tail -1)
+          binaries=$(find smarchive/build -name '*.ext.dll')
+          if [ "$(echo "$binaries" | wc -w)" != 6 ]; then
+            echo "::error::expected 6 binaries, found: $binaries"
+            exit 1
+          fi
+          for binary in $binaries; do
+            exported=$("$dumpbin" -nologo -exports "$binary" | tr -d '\r' \
+              | awk '$1 ~ /^[0-9]+$/ && $3 ~ /^[0-9A-F]{8}$/ {print $4}' | sort | tr '\n' ' ')
+            if [ "$exported" != "GetSMExtAPI " ]; then
+              echo "::error::$binary exports $exported"
+              exit 1
+            fi
+            imported=$("$dumpbin" -nologo -dependents "$binary" | tr -d '\r' | awk '/\.dll$/ && !/Dump of/ {print $1}' \
+              | tr 'a-z' 'A-Z' | sort | tr '\n' ' ')
+            echo "$binary needs $imported"
+            for dll in $imported; do
+              case "$dll" in
+                KERNEL32.DLL|BCRYPT.DLL) ;;
+                *) echo "::error::$binary needs $dll"; exit 1 ;;
+              esac
+            done
+          done
+
+      - name: Compile the plugin
+        run: |
+          curl -fsSL -o sourcemod.zip "$SOURCEMOD_DROP_WINDOWS"
+          7z x -bd -bso0 -osm sourcemod.zip
+          scripting=sm/addons/sourcemod/scripting
+          "$scripting/spcomp.exe" -i "$scripting/include" -i smarchive/scripting/include -E \
+            smarchive/scripting/smarchive.sp -o smarchive.smx
+
+      - name: Pack
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            label="$GITHUB_REF_NAME"
+          else
+            label="${GITHUB_SHA::7}"
+          fi
+
+          pack() {
+            local stage=$1 ext=$2 built=$3
+            mkdir -p "$stage/addons/sourcemod/extensions/x64"
+            cp "$built/windows-x86/$ext.ext.dll" "$stage/addons/sourcemod/extensions/"
+            cp "$built/windows-x86_64/$ext.ext.dll" "$stage/addons/sourcemod/extensions/x64/"
+          }
+
+          main=stage-main/addons/sourcemod
+          pack stage-main smarchive smarchive/build/smarchive.ext
+          mkdir -p "$main/plugins" "$main/scripting/include" "$main/licenses/smarchive"
+          cp smarchive.smx "$main/plugins/"
+          cp smarchive/scripting/smarchive.sp "$main/scripting/"
+          cp smarchive/scripting/include/smarchive.inc "$main/scripting/include/"
+          cp smarchive/LICENSE.txt smarchive/licenses/GPLv2.txt smarchive/licenses/GPLv3.txt "$main/licenses/smarchive/"
+          for port in libs/x86/share/*/copyright; do
+            cp "$port" "$main/licenses/smarchive/$(basename "$(dirname "$port")").txt"
+          done
+
+          shims=stage-shims/addons/sourcemod
+          pack stage-shims smbz2 smarchive/build/shims/smbz2.ext
+          pack stage-shims smbrotli smarchive/build/shims/smbrotli.ext
+          mkdir -p "$shims/scripting/include" "$shims/licenses/smarchive"
+          cp smarchive/scripting/shims/include/bzip2.inc smarchive/scripting/shims/include/brotli.inc \
+            "$shims/scripting/include/"
+          cp smarchive/LICENSE.txt "$shims/licenses/smarchive/"
+
+          (cd stage-main && 7z a -tzip -bd -bso0 "../sm-archive-$label-windows.zip" addons)
+          (cd stage-shims && 7z a -tzip -bd -bso0 "../sm-archive-shims-$label-windows.zip" addons)
+          echo "Contents:"
+          find stage-main stage-shims -type f | sort
+
+      - name: Upload archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm-archive-windows
+          path: sm-archive-*-windows.zip
+          if-no-files-found: error
+
+  interop-windows:
+    name: Interop (windows)
+    needs: build-windows
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Install the tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -yq --no-install-recommends gzip bzip2 xz-utils zstd lz4 brotli p7zip-full zip unzip
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download the fixtures
+        uses: actions/download-artifact@v4
+        with:
+          name: fixtures
+          path: ${{ runner.temp }}
+
+      # From the temp directory: GNU tar takes "D:\..." for a remote host.
+      - name: Unpack the fixtures
+        run: cd "$RUNNER_TEMP" && tar -xf fixtures.tar
+
+      - name: Download what the Windows build packed
+        uses: actions/download-artifact@v4
+        with:
+          name: interop-windows
+          path: ${{ runner.temp }}/fixtures/ours
+
+      - name: Let the tools unpack it
+        run: python3 -I extension/tests/fixtures/interop.py verify "$RUNNER_TEMP/fixtures"
+
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, build-windows, interop-windows]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -254,7 +524,8 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: archives
-          name: sm-archive-linux
+          pattern: sm-archive-*
+          merge-multiple: true
 
       - name: Publish release
         env:

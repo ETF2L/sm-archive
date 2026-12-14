@@ -4,6 +4,7 @@
 #ifndef SMARCHIVE_TESTS_SUPPORT_H
 #define SMARCHIVE_TESTS_SUPPORT_H
 
+#include "fs.h"
 #include "jobs.h"
 #include "paths.h"
 
@@ -24,6 +25,24 @@ std::string PathOf(const std::string &name);
 std::string ReadFile(const std::string &path);
 void WriteFile(const std::string &path, const std::string &content);
 bool Exists(const std::string &path);
+
+#ifdef _WIN32
+constexpr bool kIsWindows = true;
+#else
+constexpr bool kIsWindows = false;
+#endif
+
+/* Sets a file's execute bits; nothing on Windows, which has none. */
+void MakeExecutable(const std::string &path);
+
+/* Whether a file has the owner's execute bit; false on Windows. */
+bool IsExecutable(const std::string &path);
+
+/* A link at path to the directory at directory: a symlink on Linux, a
+ * junction (which needs no privilege) on Windows. */
+bool MakeDirectoryLink(const std::string &directory, const std::string &path);
+
+int ProcessId();
 
 /* Bytes that compress somewhat, like a log: repeated lines with numbers. */
 std::string SampleText(size_t length);

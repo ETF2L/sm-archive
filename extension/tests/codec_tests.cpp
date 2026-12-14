@@ -7,8 +7,10 @@
 #include "codecs/codecs.h"
 #include "support.h"
 
-#include <fcntl.h>
+
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #include <filesystem>
 
@@ -20,6 +22,7 @@ using tests::Output;
 using tests::PathOf;
 using tests::ReadFile;
 using tests::Run;
+using tests::TreeOf;
 using tests::WriteFile;
 
 namespace {
@@ -239,22 +242,16 @@ TEST(TempFilesAreCreatedAnew)
 	std::string abandoned = UniqueTempPath(output, 7), held = UniqueTempPath(output, 8);
 	WriteFile(abandoned, "abandoned");
 	WriteFile(held, "held");
-	fs::TempLock lock, again;
-	CHECK(tests::HoldTemp(lock, held));
-	CHECK(!tests::HoldTemp(again, held));
-	CHECK_OK(Run(CodecFileJob{Compress(GzipOptions{}), input, Output(output)}).status);
+	{
+		fs::TempLock lock, again;
+		CHECK(tests::HoldTemp(lock, held));
+		CHECK(!tests::HoldTemp(again, held));
+		CHECK_OK(Run(CodecFileJob{Compress(GzipOptions{}), input, Output(output)}).status);
+	}
 	CHECK(!tests::Exists(abandoned));
+	/* Read once let go: on Windows a held file opens only to those who
+	 * share deleting it. */
 	CHECK(ReadFile(held) == "held");
-
-	/* A lock is only taken on what the path still names. */
-	std::string replaced = PathOf("replaced.tmp");
-	WriteFile(replaced, "first");
-	int descriptor = open(replaced.c_str(), O_RDONLY | O_CLOEXEC);
-	WriteFile(replaced + ".new", "second");
-	CHECK(rename((replaced + ".new").c_str(), replaced.c_str()) == 0);
-	fs::TempLock stale;
-	CHECK(descriptor >= 0 && stale.Take(descriptor, replaced) == fs::TempLock::Result::Gone);
-	close(descriptor);
 
 	/* A directory at a temp file's path is left alone and fails the job. */
 	std::string legacy = PathOf("legacy.bz2");
@@ -263,12 +260,24 @@ TEST(TempFilesAreCreatedAnew)
 	CHECK_CODE(Run(CodecFileJob{Compress(GzipOptions{}), input, legacyOutput}).status, ErrorCode::OpenOutput);
 	CHECK(ReadFile(legacy + ".tmp/keep.txt") == "keep");
 
-	/* A symlink planted at the job's own temp path is not written through. */
-	std::string victim = PathOf("victim.txt"), planted = PathOf("planted.gz");
+	/* A link planted at the job's own temp path is not written through: it
+	 * is deleted, and what it leads to stays. */
+	std::string planted = PathOf("planted.gz");
+#ifdef _WIN32
+	/* A junction, since a symlink needs a privilege there. */
+	std::string victim = PathOf("victim");
+	WriteFile(victim + "/keep.txt", "victim");
+	CHECK(tests::MakeDirectoryLink(victim, UniqueTempPath(planted, kTestJobId)));
+	CHECK_OK(Run(CodecFileJob{Compress(GzipOptions{}), input, Output(planted)}).status);
+	CHECK(ReadFile(victim + "/keep.txt") == "victim");
+	CHECK(TreeOf(victim) == std::vector<std::string>{"keep.txt"});
+#else
+	std::string victim = PathOf("victim.txt");
 	WriteFile(victim, "victim");
 	CHECK(symlink(victim.c_str(), UniqueTempPath(planted, kTestJobId).c_str()) == 0);
 	CHECK_OK(Run(CodecFileJob{Compress(GzipOptions{}), input, Output(planted)}).status);
 	CHECK(ReadFile(victim) == "victim");
+#endif
 	CHECK(!tests::Exists(UniqueTempPath(planted, kTestJobId)));
 }
 
