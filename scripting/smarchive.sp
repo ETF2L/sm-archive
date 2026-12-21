@@ -27,7 +27,7 @@ public Plugin myinfo = {
 	name = "SMArchive",
 	author = "ETF2L Contributors, Dave",
 	description = "Cvars and admin commands of the smarchive extension",
-	version = "1.0.0",
+	version = "1.1.0",
 	url = "https://github.com/etf2l/sm-archive"
 };
 

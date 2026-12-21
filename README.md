@@ -48,7 +48,7 @@ keeping SourceTV demos and logs in less space, and preparing `.bz2` copies for t
    | `addons/sourcemod/licenses/smarchive/` | The license texts of SMArchive and the libraries. |
 
 To check that it runs, enter `sm exts list` in the server console; it lists
-`SourceMod compression and archives (1.0.0)`. `sm_archive_versions` names the libraries.
+`SourceMod compression and archives (1.1.0)`. `sm_archive_versions` names the libraries.
 
 ### Replacing SMbz2 and SMbrotli
 
