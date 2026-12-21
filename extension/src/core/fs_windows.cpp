@@ -34,6 +34,13 @@ namespace {
  * directory for writing to create a hardlink or rename something into it. */
 constexpr DWORD kLockAccess = DELETE | FILE_READ_ATTRIBUTES;
 constexpr DWORD kLockShare = FILE_SHARE_READ | FILE_SHARE_WRITE;
+/* A staging directory is held without delete access until it is renamed
+ * or deleted: Windows Server 2022 refuses to create a hardlink in a
+ * directory open with delete access. Not sharing deleting, it still keeps
+ * every lock and sweep off, and fails while one holds it; listing is what
+ * makes it count, as Windows leaves a handle that only reads attributes
+ * out of its sharing checks. */
+constexpr DWORD kDirectoryLockAccess = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
 constexpr DWORD kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 /* Opens directories too, and a link itself rather than what it leads to. */
 constexpr DWORD kOpenEntryFlags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
@@ -196,6 +203,17 @@ bool IsPlainDirectory(DWORD attributes)
 bool TagOf(HANDLE handle, FILE_ATTRIBUTE_TAG_INFO &tag)
 {
 	return GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag)) != 0;
+}
+
+bool IdOf(HANDLE handle, FILE_ID_INFO &id)
+{
+	return GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id)) != 0;
+}
+
+bool IsSameId(const FILE_ID_INFO &first, const FILE_ID_INFO &second)
+{
+	return first.VolumeSerialNumber == second.VolumeSerialNumber &&
+	       std::memcmp(&first.FileId, &second.FileId, sizeof(first.FileId)) == 0;
 }
 
 /* Marks what handle is open on for deletion: gone from its directory at
@@ -496,7 +514,35 @@ void TempLock::Release()
 	if (m_handle)
 		CloseHandle(static_cast<HANDLE>(m_handle));
 	m_handle = nullptr;
+	m_hasDeleteAccess = false;
 	m_path.clear();
+}
+
+bool TempLock::TakeDeleteAccess()
+{
+	if (m_hasDeleteAccess)
+		return true;
+	FILE_ID_INFO heldId, reopenedId;
+	bool isHeldIdKnown = IdOf(static_cast<HANDLE>(m_handle), heldId);
+	CloseHandle(static_cast<HANDLE>(m_handle));
+	m_handle = nullptr;
+	if (!isHeldIdKnown) {
+		Release();
+		return false;
+	}
+	HANDLE reopened = OpenEntry(SystemPath(m_path), kLockAccess, kLockShare);
+	if (reopened == INVALID_HANDLE_VALUE) {
+		Release();
+		return false;
+	}
+	if (!IdOf(reopened, reopenedId) || !IsSameId(heldId, reopenedId)) {
+		CloseHandle(reopened);
+		Release();
+		return false;
+	}
+	m_handle = reopened;
+	m_hasDeleteAccess = true;
+	return true;
 }
 
 bool TempLock::Hold(const std::string &path)
@@ -509,6 +555,7 @@ bool TempLock::Hold(const std::string &path)
 	if (handle == INVALID_HANDLE_VALUE)
 		return false;
 	m_handle = handle;
+	m_hasDeleteAccess = true;
 	m_path = path;
 	return true;
 }
@@ -516,7 +563,7 @@ bool TempLock::Hold(const std::string &path)
 RenameResult TempLock::Publish(const std::string &target, bool isReplacing)
 {
 	std::wstring name = KernelPath(target);
-	if (!m_handle || name.empty())
+	if (!m_handle || name.empty() || !TakeDeleteAccess())
 		return RenameResult::Failed;
 	DWORD nameBytes = static_cast<DWORD>(name.size() * sizeof(wchar_t));
 	std::vector<uint8_t> buffer(sizeof(FILE_RENAME_INFO) + nameBytes);
@@ -556,7 +603,7 @@ RenameResult TempLock::Publish(const std::string &target, bool isReplacing)
 
 void TempLock::Delete()
 {
-	if (m_handle)
+	if (m_handle && TakeDeleteAccess())
 		DeleteHeld(static_cast<HANDLE>(m_handle), SystemPath(m_path));
 	Release();
 }
@@ -585,6 +632,7 @@ CreateResult CreateLockedFile(const std::string &path, TempLock &lock, UniqueFil
 		return CreateResult::Failed;
 	}
 	lock.m_handle = lockHandle;
+	lock.m_hasDeleteAccess = true;
 	lock.m_path = path;
 	if (onCreated)
 		onCreated(path);
@@ -603,7 +651,7 @@ CreateResult CreateLockedDirectory(const std::string &path, TempLock &lock, Crea
 		return CreateResult::Failed;
 	if (!CreateDirectoryW(wide.c_str(), nullptr))
 		return IsRaceError(GetLastError()) ? CreateResult::Raced : CreateResult::Failed;
-	HANDLE handle = OpenEntry(wide, kLockAccess, kLockShare);
+	HANDLE handle = OpenEntry(wide, kDirectoryLockAccess, kLockShare);
 	if (handle == INVALID_HANDLE_VALUE) {
 		DWORD error = GetLastError();
 		/* Another job's sweep holds it, and deletes it. */

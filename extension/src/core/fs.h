@@ -125,9 +125,11 @@ using CreatedHook = void (*)(const std::string &path);
 
 /* What a running job holds on its temp file or staging directory, so that
  * other jobs, of other server processes too, can tell it from one an
- * interrupted job left behind. Linux: a flock(). Windows: a handle with
- * delete access that does not share deleting, which no other holder can
- * open meanwhile. Released when destroyed. */
+ * interrupted job left behind. Linux: a flock(). Windows: a handle that
+ * does not share deleting, so no other holder can open it with delete
+ * access meanwhile; a temp file's handle has delete access itself, a
+ * staging directory's takes it only to be renamed or deleted. Released
+ * when destroyed. */
 class TempLock {
 public:
 	TempLock() = default;
@@ -142,11 +144,13 @@ public:
 
 	/* Renames what it holds onto target and lets go: replacing a file at
 	 * target when isReplacing, else only while nothing is at target,
-	 * checked atomically. Still held when it fails. */
+	 * checked atomically. Still held when it fails, unless it was lost
+	 * while taking delete access. */
 	RenameResult Publish(const std::string &target, bool isReplacing);
 
 	/* Deletes what it holds (a directory with everything in it, never
-	 * following a symlink) and lets go. */
+	 * following a symlink) and lets go; nothing when it was lost while
+	 * taking delete access. */
 	void Delete();
 
 private:
@@ -158,7 +162,13 @@ private:
 
 	std::string m_path;
 #ifdef _WIN32
+	/* Takes delete access on what it holds, if its handle lacks it: closes
+	 * the handle and opens the path again, keeping it only if it is still
+	 * the same file or directory. False, and let go, when it is not. */
+	bool TakeDeleteAccess();
+
 	void *m_handle = nullptr;
+	bool m_hasDeleteAccess = false;
 #else
 	int m_descriptor = -1;
 #endif

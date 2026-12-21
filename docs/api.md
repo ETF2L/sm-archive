@@ -79,15 +79,17 @@ extraction writes into `<targetDir>.<job>.smarchive.tmp/` and renames it onto `t
 failure the temp file or staging directory is deleted, and the output does not exist or is unchanged.
 
 A temp file or staging directory is always created anew and never written through a symlink. A running job locks its
-temp file or staging directory (Linux: `flock`; Windows: it holds it open with delete access, sharing only reading and
-writing, which no other job can open meanwhile), and a job first deletes every `<outFile>.<n>.smarchive.tmp` and
-`<targetDir>.<n>.smarchive.tmp`, file or directory with everything in it, that no running job holds, of this server or
-of another one in the same game directory: what an interrupted job (a crash, a server stopped meanwhile) left behind is
-gone with the next job that writes the same output. On Linux another job's sweep may delete a fresh temp file or staging
-directory before its job locks it; it is then created again, up to three times in all. On Windows a job creates it
-locked. While a job holds its temp file, Windows opens it only to those who share deleting it. When a running job holds
-the job's own temp name, the job fails. A shim's job writes SMbz2's and SMbrotli's `<outFile>.tmp` instead: a file or
-symlink there is deleted first, a directory there is left alone and fails the job with `ArchiveError_OpenOutput`.
+temp file or staging directory (Linux: `flock`; Windows: it holds it open sharing only reading and writing, so no other
+job can open it with delete access meanwhile; it holds a temp file with delete access, a staging directory without it
+until it renames or deletes it at the end, when it opens it again and goes on only if it is still the same directory),
+and a job first deletes every `<outFile>.<n>.smarchive.tmp` and `<targetDir>.<n>.smarchive.tmp`, file or directory with
+everything in it, that no running job holds, of this server or of another one in the same game directory: what an
+interrupted job (a crash, a server stopped meanwhile) left behind is gone with the next job that writes the same output.
+On Linux another job's sweep may delete a fresh temp file or staging directory before its job locks it; it is then
+created again, up to three times in all. On Windows a job creates it locked. While a job holds its temp file, Windows
+opens it only to those who share deleting it. When a running job holds the job's own temp name, the job fails. A shim's
+job writes SMbz2's and SMbrotli's `<outFile>.tmp` instead: a file or symlink there is deleted first, a directory there
+is left alone and fails the job with `ArchiveError_OpenOutput`.
 
 A job checks in this order: an existing output (unless `overwrite`), the output's directory (created if
 `createPath`, even when the job fails later), the input.
