@@ -43,7 +43,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Run pawncritic and pawntidy
         uses: davenonymous/sourcepawn-tools@v0
@@ -64,7 +64,7 @@ jobs:
           sudo apt-get install -yq --no-install-recommends gzip bzip2 xz-utils zstd lz4 brotli p7zip-full zip unzip
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # As a tar: an artifact keeps neither empty directories (the tools'
       # tree has one) nor modes.
@@ -77,7 +77,7 @@ jobs:
           tar -cf "$RUNNER_TEMP/fixtures.tar" -C "$RUNNER_TEMP" fixtures
 
       - name: Upload the fixtures
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fixtures
           path: ${{ runner.temp }}/fixtures.tar
@@ -99,12 +99,12 @@ jobs:
             pkg-config gzip bzip2 xz-utils zstd lz4 brotli p7zip-full
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: smarchive
 
       - name: Checkout SourceMod
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: alliedmodders/sourcemod
           ref: ${{ env.SOURCEMOD_COMMIT }}
@@ -118,14 +118,14 @@ jobs:
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
       - name: Checkout vcpkg
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: microsoft/vcpkg
           ref: ${{ steps.vcpkg.outputs.commit }}
           path: vcpkg
 
       - name: Cache the vcpkg packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/vcpkg-archives
           key: vcpkg-${{ hashFiles('smarchive/vcpkg/**') }}
@@ -143,7 +143,7 @@ jobs:
           done
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -160,7 +160,7 @@ jobs:
           ambuild
 
       - name: Download the fixtures
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: fixtures
           path: ${{ runner.temp }}
@@ -271,7 +271,7 @@ jobs:
           extensions: ${{ github.workspace }}/stage-main/addons/sourcemod/extensions
 
       - name: Upload archives
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sm-archive-linux
           path: sm-archive-*-linux.tar.gz
@@ -287,12 +287,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: smarchive
 
       - name: Checkout SourceMod
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: alliedmodders/sourcemod
           ref: ${{ env.SOURCEMOD_COMMIT }}
@@ -306,7 +306,7 @@ jobs:
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
       - name: Checkout vcpkg
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: microsoft/vcpkg
           ref: ${{ steps.vcpkg.outputs.commit }}
@@ -320,7 +320,7 @@ jobs:
         run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
 
       - name: Cache the vcpkg packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/vcpkg-archives
           key: vcpkg-windows-${{ steps.image.outputs.version }}-${{ hashFiles('smarchive/vcpkg/**') }}
@@ -341,7 +341,7 @@ jobs:
           done
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -358,7 +358,7 @@ jobs:
           ambuild
 
       - name: Download the fixtures
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: fixtures
           path: ${{ runner.temp }}
@@ -376,7 +376,7 @@ jobs:
           done
 
       - name: Upload what the tests packed for the tools
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: interop-windows
           path: ${{ runner.temp }}/fixtures/ours
@@ -459,7 +459,7 @@ jobs:
           find stage-main stage-shims -type f | sort
 
       - name: Upload archives
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sm-archive-windows
           path: sm-archive-*-windows.zip
@@ -477,10 +477,10 @@ jobs:
           sudo apt-get install -yq --no-install-recommends gzip bzip2 xz-utils zstd lz4 brotli p7zip-full zip unzip
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download the fixtures
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: fixtures
           path: ${{ runner.temp }}
@@ -490,7 +490,7 @@ jobs:
         run: cd "$RUNNER_TEMP" && tar -xf fixtures.tar
 
       - name: Download what the Windows build packed
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: interop-windows
           path: ${{ runner.temp }}/fixtures/ours
@@ -508,7 +508,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Check that the tag matches the extension version
         run: |
@@ -521,7 +521,7 @@ jobs:
           echo "Version $version matches tag $tag"
 
       - name: Download archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: archives
           pattern: sm-archive-*
